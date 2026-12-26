@@ -594,12 +594,10 @@ const KRWTargetProfile *KRWTargetProfileFromPatchfinder(
     }
 
     if (family == KRWCarrierFamilyAutomatic) {
-        // AppleH11ANEInterface devices (A13 through A16, M1, M2) share the
-        // driver the native H12 carriers were built against. On the H16
-        // interface, subtype 7 takes the single-map carrier; subtype 9
-        // (H17, M5) was measured to complete carrier loads the way H18
-        // does, so everything newer takes the two-map carrier.
-        if (strstr(k->aneInterface, "AppleH11ANEInterface")) {
+        // A16 still reports H11, but its 237/238 sink cannot use the sealed
+        // H12 carrier's 235/236 maps. Select by the derived geometry too.
+        if (strstr(k->aneInterface, "AppleH11ANEInterface") &&
+            k->readSinkLowPlane == 235) {
             family = KRWCarrierFamilyH12;
         } else {
             family = hwxCPUSubtype == 7 ? KRWCarrierFamilyH16 :

@@ -731,19 +731,36 @@ static void installHooks(void) {
 
 #pragma mark - Exploit (silent, background)
 
-static void runExploit(void) {
+@interface TGFileSystemListViewController : UIViewController
+- (void)doLoadingPage;
+@end
+
+static void reloadFileBrowsers(UIViewController *controller) {
+    NSCAssert([NSThread isMainThread], @"File browsers must reload on the main thread");
+    if ([controller isKindOfClass:NSClassFromString(@"TGFileSystemListViewController")]) {
+        [(TGFileSystemListViewController *)controller doLoadingPage];
+    }
+    for (UIViewController *child in controller.childViewControllers) {
+        reloadFileBrowsers(child);
+    }
+    if (controller.presentedViewController) {
+        reloadFileBrowsers(controller.presentedViewController);
+    }
+}
+
+static BOOL runExploit(void) {
     if (terminus_os_supported()) {
         NSLog(@"[Tweak] iOS 27.0-27.2.1: running Terminus...");
         int tret = terminus_sandbox_escape();
         NSLog(@"[Tweak] terminus_sandbox_escape returned %d", tret);
-        return;
+        return tret == 0;
     }
 
     NSLog(@"[Tweak] Running kexploit...");
     int kret = kexploit_opa334();
     if (kret != 0) {
         NSLog(@"[Tweak] kexploit failed: %d", kret);
-        return;
+        return NO;
     }
     g_legacy_krw_ready = YES;
 
@@ -759,6 +776,7 @@ static void runExploit(void) {
     // Auto-chown runs lazily via the contentsOfDirectoryAtPath: hook: the
     // first time Filza lists anything inside /var/containers/Bundle/Application/
     // <UUID>/<Name>.app, apfs_own_tree fires on that .app in the background.
+    return sret == 0;
 }
 
 #pragma mark - Entry Point
@@ -786,7 +804,17 @@ __attribute__((constructor)) void TweakInit(void) {
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
         object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            runExploit();
+            if (runExploit()) {
+                // The first listing ran before access was granted; discard its error.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                            reloadFileBrowsers(window.rootViewController);
+                        }
+                    }
+                });
+            }
         });
     }];
 }
