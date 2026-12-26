@@ -36,8 +36,21 @@ static NSString *BootIdentity(void) {
 
 // One-line outcome in Documents/terminus_status.txt, readable from Filza
 // itself when no console is attached.
+static NSString *gLastStatus;
+
+const char *terminus_last_status(void) {
+    @synchronized ([NSFileManager class]) {
+        return gLastStatus.UTF8String;
+    }
+}
+
 static void RecordStatus(NSString *status) {
     NSLog(@"[Terminus] %@", status);
+    @synchronized ([NSFileManager class]) {
+        gLastStatus = [NSString stringWithFormat:@"%@ %@: %@",
+            SysctlString("hw.machine") ?: @"?",
+            SysctlString("kern.osversion") ?: @"?", status];
+    }
     NSString *line = [NSString stringWithFormat:@"%@ %@ %@ %@\n", [NSDate date],
         SysctlString("hw.machine") ?: @"?", SysctlString("kern.osversion") ?: @"?",
         status];

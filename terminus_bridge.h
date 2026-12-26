@@ -24,4 +24,8 @@ bool terminus_consume_cached_tokens(void);
 // non-zero store is not safe on MTE-tagged heap objects.
 int terminus_sandbox_escape(void);
 
+// Last outcome recorded by this process (device, build and reason), or NULL
+// when nothing has run yet. Used to tell the user why a run failed.
+const char *terminus_last_status(void);
+
 #endif

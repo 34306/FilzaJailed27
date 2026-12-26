@@ -576,6 +576,8 @@ static BOOL Write64(NSMutableData *data, NSUInteger offset, uint64_t value) {
     return YES;
 }
 
+static const uint32_t kH12NativeReadSinkLowPlane = 235;
+
 static BOOL UsesH12NativeReadCarrier(const KRWTargetProfile *profile) {
     return profile && profile->readTemplate &&
         strcmp(profile->readTemplate, "read_h12_template") == 0;
@@ -586,9 +588,19 @@ static BOOL H12NativeReadCarrierMatchesProfile(
     const KRWTargetProfile *profile,
     const KRWHWXNativeReadLayout *layout) {
     if (!profile || !layout || !layout->vectorCapacityRecords) return NO;
+    // The carrier ships with the 27.2 sink lane (saved x27, planes 235/236).
+    // 27.0.x keeps the result object in x26 instead (237/238); the patch step
+    // rewrites the two sink records, so the template itself is always matched
+    // against its native planes and the profile only has to name a lane the
+    // patch step knows.
+    if ((profile->readSinkLowPlane != kH12NativeReadSinkLowPlane &&
+         profile->readSinkLowPlane != 237) ||
+        profile->readSinkHighPlane != profile->readSinkLowPlane + 1) {
+        return NO;
+    }
     const uint32_t expectedPlanes[KRWHWXNativeReadMapCount] = {
-        profile->readSinkLowPlane, 251,
-        profile->readSinkHighPlane, 252,
+        kH12NativeReadSinkLowPlane, 251,
+        kH12NativeReadSinkLowPlane + 1, 252,
     };
     uint32_t groupSymbol = 0;
     for (NSUInteger index = 0;
@@ -1154,9 +1166,16 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         id value = ((id (*)(id, SEL))implementation)(info, selector);
         NSString *text = [value isKindOfClass:NSString.class] ?
             [value lowercaseString] : nil;
+        // Same table the driver's initializeANESoCConfig uses to turn the
+        // device tree's ane-type into the HWX cpusubtype; the "g" variants
+        // (M-series) share their base generation's subtype.
         NSDictionary<NSString *, NSNumber *> *known = @{
-            @"h12": @3, @"h16": @7, @"h17": @9, @"h18": @11,
+            @"h12": @3, @"h13": @4, @"h14": @5, @"h15": @6, @"h16": @7,
+            @"h17": @9, @"h18": @10, @"h19": @11,
         };
+        if (text.length > 3 && [text hasSuffix:@"g"]) {
+            text = [text substringToIndex:text.length - 1];
+        }
         subtype = known[text ?: @""].unsignedIntValue;
     }
     return subtype;
@@ -1549,9 +1568,11 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (!_zeroTemplate) return NO;
     NSString *layoutError = nil;
     if (UsesH12NativeReadCarrier(_profile)) {
+        // Locate the records by the planes the template was compiled with;
+        // the profile's sink lane is applied when the carrier is patched.
         const uint32_t requiredPlanes[KRWHWXNativeReadMapCount] = {
-            _profile->readSinkLowPlane, 251,
-            _profile->readSinkHighPlane, 252,
+            kH12NativeReadSinkLowPlane, 251,
+            kH12NativeReadSinkLowPlane + 1, 252,
         };
         if (!KRWHWXResolveNativeReadLayout(
                 _readTemplate, requiredPlanes, &_nativeReadLayout,
@@ -2766,7 +2787,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     // returns a live program after processing the malicious PlanarMap pair.
     // Pin that completion shape as tightly as the legacy post-store reject:
     // the exact H12 carrier has eight inputs and one output.
-    BOOL h12Completed = _profile->hwxCPUSubtype == 3 &&
+    // This is a property of the carrier, not of the chip: every
+    // AppleH11ANEInterface device loads it retargeted to its own subtype.
+    BOOL h12Completed = UsesH12NativeReadCarrier(_profile) &&
         _profile->zeroMapCount == 1 && !result.exceptionRaised &&
         result.loaded && result.programHandle != 0 &&
         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
@@ -3755,8 +3778,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     uint32_t readContextLowPlane = 251;
     uint32_t readContextHighPlane = readContextLowPlane + 1;
     if (readSinkHighPlane != readSinkLowPlane + 1 ||
-        (h12NativeReadCarrier ? readSinkLowPlane != 235 :
-         (readSinkLowPlane != 235 && readSinkLowPlane != 237))) {
+        (readSinkLowPlane != 235 && readSinkLowPlane != 237)) {
         return [self fail:@"profile read sink planes are unsupported"
                          code:34 error:error];
     }
@@ -4971,7 +4993,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     KRWModelLoadResult *maxResult = nil;
     NSString *route = nil;
     BOOL issued = NO;
-    const BOOL h12DirectZero = _profile->hwxCPUSubtype == 3 &&
+    const BOOL h12DirectZero = UsesH12NativeReadCarrier(_profile) &&
         _profile->zeroMapCount == 1 && value == 0;
     if (h12DirectZero) {
         // H12's native zero carrier can publish parser residue after the
@@ -5014,7 +5036,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     KRWModelLoadResult *rollbackZero = nil;
     KRWModelLoadResult *rollbackMax = nil;
     BOOL rollbackIssued = NO;
-    const BOOL h12RollbackZero = _profile->hwxCPUSubtype == 3 &&
+    const BOOL h12RollbackZero = UsesH12NativeReadCarrier(_profile) &&
         _profile->zeroMapCount == 1 && baseline == 0;
     if (h12RollbackZero) {
         rollbackIssued = [self write64AtAddress:address value:baseline
