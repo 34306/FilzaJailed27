@@ -19,9 +19,9 @@ bool terminus_consume_cached_tokens(void);
 // and the data volume, consume them, cache them for the rest of the boot.
 // Returns 0 on success.
 //
-// Only file access is provided on this path. The kernel-write helpers used
-// on older systems (apfs_own, sandbox_elevate_to_root) stay off: Terminus'
-// non-zero store is not safe on MTE-tagged heap objects.
+// The process credential is not changed on this path (it is in read-only
+// kernel memory). Items of other users are handled one at a time with
+// terminus_take_ownership().
 int terminus_sandbox_escape(void);
 
 // Last outcome recorded by this process (device, build and reason), or NULL
@@ -31,6 +31,18 @@ const char *terminus_last_status(void);
 // The last 80 lines the engine logged in this process, newline-separated.
 // Copied to the pasteboard with the failure text so a report carries them.
 const char *terminus_log_tail(void);
+
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+// Makes the current user the owner of each path (files or directories on the
+// data volume) so ordinary Unix permissions let the app modify them. Runs a
+// short kernel session. Returns how many paths changed owner, -1 when the
+// kernel session failed or the feature is off.
+int terminus_take_ownership(NSArray<NSString *> *paths);
+// Same mechanism with an explicit owner and group ((gid_t)-1 keeps the
+// group); used to hand an item back.
+int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group);
+#endif
 
 // The engine's most recent log line ("" before the first one).
 const char *terminus_last_log_line(void);

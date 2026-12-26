@@ -163,7 +163,24 @@ static NSInteger NoteFailure(BOOL failed) {
     return count;
 }
 
+static NSLock *KernelLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static int SandboxEscapeLocked(void);
+int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group);
+
 int terminus_sandbox_escape(void) {
+    [KernelLock() lock];
+    int result = SandboxEscapeLocked();
+    [KernelLock() unlock];
+    return result;
+}
+
+static int SandboxEscapeLocked(void) {
     @autoreleasepool {
         // "<panics> <build stamp> <boot>": a new build of the tweak starts
         // from zero, so an update is never locked out by an older build.
@@ -284,4 +301,68 @@ int terminus_sandbox_escape(void) {
             @"tokens issued but the sandbox is still closed");
         return escaped ? 0 : -3;
     }
+}
+
+// Ownership changes write to kernel heap objects. If the device goes down
+// during one, the marker survives into the next boot and the feature stays
+// off until Documents/.terminus_own_attempt is deleted.
+int terminus_take_ownership(NSArray<NSString *> *paths) {
+    return terminus_set_owner(paths, getuid(), (gid_t)-1);
+}
+
+int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group) {
+    if (!paths.count || !terminus_os_supported()) return 0;
+    [KernelLock() lock];
+    int result = -1;
+    @autoreleasepool {
+        NSURL *markerURL = StateURL(@".terminus_own_attempt");
+        NSString *bootTag = BootIdentity() ?: @"-";
+        NSString *saved = [[NSString stringWithContentsOfURL:markerURL
+            encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (saved.length && ![saved isEqualToString:bootTag]) {
+            NSLog(@"[Terminus] ownership changes are off: the device "
+                  @"restarted during one");
+            [KernelLock() unlock];
+            return -1;
+        }
+        [bootTag writeToURL:markerURL atomically:YES
+                   encoding:NSUTF8StringEncoding error:nil];
+        krw_log_block_t logger = ^(NSString *line) {
+            NSLog(@"[Terminus] %@", line);
+            NoteLogLine(line);
+        };
+        int status = krw_init(logger);
+        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        if (status == KRWStatusOK) {
+            NSString *failure = nil;
+            NSArray<NSString *> *changed = krw_apfs_take_ownership(
+                paths, owner, group, logger, &failure);
+            int closed = krw_deinit();
+            NSLog(@"[Terminus] ownership: %lu changed, krw_deinit=%d%@",
+                  (unsigned long)changed.count, closed,
+                  failure ? [@", " stringByAppendingString:failure] : @"");
+            if (changed.count && owner == getuid()) {
+                // Record of what was changed, so it can be put back by hand.
+                NSURL *journalURL = StateURL(@"terminus_owned.txt");
+                NSMutableString *journal = [([NSString
+                    stringWithContentsOfURL:journalURL
+                    encoding:NSUTF8StringEncoding error:nil] ?: @"")
+                    mutableCopy];
+                for (NSString *path in changed) {
+                    [journal appendFormat:@"%@ %@\n", NSDate.date, path];
+                }
+                [journal writeToURL:journalURL atomically:YES
+                           encoding:NSUTF8StringEncoding error:nil];
+            }
+            result = (int)changed.count;
+        } else {
+            NSLog(@"[Terminus] ownership: krw_init failed (%d): %@", status,
+                  krw_last_error());
+        }
+        [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
+    }
+    [KernelLock() unlock];
+    return result;
 }
