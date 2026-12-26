@@ -96,53 +96,63 @@ bool terminus_consume_cached_tokens(void) {
     return escaped;
 }
 
-// A run that takes the device down never reaches the cleanup below, so the
-// counter survives. After two such runs the exploit stays off until the user
-// deletes Documents/.terminus_attempts.
-static const NSInteger kMaximumUnfinishedAttempts = 2;
+// A run killed after the kernel-write phase begins may leave host_statistics64
+// cache entries half restored. Only a reboot clears that state, so an
+// interrupted run on the same boot must not be retried. The boot identity in
+// the file resets the counter automatically after a reboot.
+static const NSInteger kMaximumUnfinishedAttempts = 1;
 
 int terminus_sandbox_escape(void) {
     @autoreleasepool {
-        // "<count> <build stamp>": a new build of the tweak starts from zero,
-        // so an update is never locked out by an older build's failures.
+        // "<count> <build stamp> <boot>": a new build or a new boot starts
+        // from zero, so an update or reboot is never locked out.
         NSURL *attemptsURL = StateURL(@".terminus_attempts");
         NSString *stamp = @(__DATE__ "_" __TIME__);
         stamp = [stamp stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+        NSString *boot = BootIdentity() ?: @"";
         NSArray<NSString *> *saved = [[[NSString
             stringWithContentsOfURL:attemptsURL encoding:NSUTF8StringEncoding
                               error:nil] stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet]
             componentsSeparatedByString:@" "];
-        NSInteger attempts = (saved.count == 2 && [saved[1] isEqual:stamp]) ?
-            saved[0].integerValue : 0;
+        NSInteger attempts = 0;
+        if (saved.count == 3 && [saved[1] isEqual:stamp] &&
+            [saved[2] isEqual:boot]) {
+            attempts = saved[0].integerValue;
+        } else if (saved.count == 2 && saved[0].integerValue > 0) {
+            // 3.2-era file has no boot identity. Do not assume the current
+            // boot is clean: require one reboot, and rewrite the file with
+            // this boot so the next launch after rebooting resets it.
+            attempts = kMaximumUnfinishedAttempts;
+        }
         if (attempts >= kMaximumUnfinishedAttempts) {
-            RecordStatus([NSString stringWithFormat:
-                @"disabled: %ld earlier runs did not finish. Delete "
-                @"Documents/.terminus_attempts to try again.", (long)attempts]);
+            if (saved.count != 3 || ![saved[2] isEqual:boot]) {
+                [[NSString stringWithFormat:@"%ld %@ %@\n",
+                    (long)attempts, stamp, boot]
+                    writeToURL:attemptsURL atomically:YES
+                     encoding:NSUTF8StringEncoding error:nil];
+            }
+            RecordStatus(@"previous attempt was interrupted on this boot. "
+                @"Reboot your iPhone, then reopen Filza.");
             return -10;
         }
         void (^arm)(BOOL) = ^(BOOL armed) {
             if (armed) {
-                [[NSString stringWithFormat:@"%ld %@\n", (long)attempts + 1,
-                    stamp] writeToURL:attemptsURL atomically:YES
-                             encoding:NSUTF8StringEncoding error:nil];
+                [[NSString stringWithFormat:@"%ld %@ %@\n",
+                    (long)attempts + 1, stamp, boot]
+                    writeToURL:attemptsURL atomically:YES
+                     encoding:NSUTF8StringEncoding error:nil];
             } else {
                 [NSFileManager.defaultManager removeItemAtURL:attemptsURL
                                                         error:nil];
             }
         };
-        arm(YES);
 
-        // Closing the app during the kernelcache download is not a crash:
-        // the counter is off for exactly that phase.
+        // krw_init only reads the kernel (kernelcache/KASLR disclosure). The
+        // first kernel write happens in krw_sandbox_issue_tokens, so do not
+        // count a force-quit during the slow KASLR phase as an unfinished run.
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
-            if ([line containsString:@"KASLR KERNELCACHE downloading"]) {
-                arm(NO);
-            } else if ([line containsString:@"KASLR KERNELCACHE downloaded"] ||
-                       [line containsString:@"KASLR KERNELCACHE download failed"]) {
-                arm(YES);
-            }
         };
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
@@ -162,6 +172,7 @@ int terminus_sandbox_escape(void) {
             [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];
             return -1;
         }
+        arm(YES);
 
         NSString *failure = nil;
         NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(
@@ -175,7 +186,6 @@ int terminus_sandbox_escape(void) {
             return -2;
         }
 
-        NSString *boot = BootIdentity();
         if (boot.length) {
             [@{@"boot": boot, @"tokens": tokens}
                 writeToURL:StateURL(@".terminus_tokens") atomically:YES];
