@@ -137,8 +137,10 @@
     // Check for range support
     NSString* range = [response valueForHTTPHeaderField:@"Accept-Ranges"];
     if (![range isEqualToString:@"bytes"]) {
-        log(@"Server does not support range requests!");
-        return err(@"Server does not support range requests!");
+        // Some CDN nodes and proxies leave Accept-Ranges out of the HEAD
+        // reply and still honour Range. The ranged GET below is the real
+        // test: it fails unless the reply is a 206.
+        log(@"HEAD reply has no Accept-Ranges header; trying a ranged request anyway");
     }
 
     self->_size = response.expectedContentLength;

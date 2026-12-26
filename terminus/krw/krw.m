@@ -399,6 +399,17 @@ static NSString *SysctlString(const char *name) {
                                   encoding:NSUTF8StringEncoding];
 }
 
+// Builds that ship the same kernel as another build are treated as that
+// build: the profile, the kernelcache download and the caches all key on it.
+// 24A94232 (iPhone Duo, 27.1) has no firmware listed anywhere; its kernel is
+// the one in 24A94425. The KASLR step still refuses a kernelcache whose
+// version string is not the running kernel's.
+static NSString *RunningBuild(void) {
+    NSString *build = SysctlString("kern.osversion");
+    if ([build isEqualToString:@"24A94232"]) return @"24A94425";
+    return build;
+}
+
 static NSData *HostVMInfo64Copy(NSUInteger calls,
                                 kern_return_t *lastReturn,
                                 mach_msg_type_number_t *lastCount) {
@@ -1094,7 +1105,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 - (NSString *)targetIdentifier {
     if (_profile) return KRWTargetProfileName(_profile);
     return KRWTargetIdentifier(SysctlString("hw.machine") ?: @"",
-                               SysctlString("kern.osversion") ?: @"");
+                               RunningBuild() ?: @"");
 }
 
 - (BOOL)copyProcessLayout:(KRWProcessLayout *)layout {
@@ -1668,7 +1679,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (self.ready) return YES;
     self.staged = NO;
     NSString *machine = SysctlString("hw.machine") ?: @"";
-    NSString *build = SysctlString("kern.osversion") ?: @"";
+    NSString *build = RunningBuild() ?: @"";
     if (!_profile &&
         ![self selectProfileForMachine:machine build:build error:error]) {
         return NO;
@@ -3991,6 +4002,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     uint64_t restoreStart = mach_absolute_time();
     NSData *relayRestored = nil;
     BOOL restoreVerified = NO;
+    BOOL refreshVerify = NO;
     BOOL resetCurrent = YES;
     BOOL resetLast = YES;
     BOOL controlsRearmed = NO;
@@ -4108,10 +4120,24 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                     restoreVerified]];
             }
         }
+        // The exact comparison assumes nothing but this read wrote the
+        // relay. The older ANE families (A13-A15 reports on 27.0.1, all
+        // "relay exact-restore verification failed") republish their own
+        // bookkeeping into +0xa0/+0xa8/+0xc0 during the restore loads, as the
+        // native H12 carrier does. When the exact comparison fails, fall back
+        // to the check H12 uses: rearm the cache, let it rebuild, freeze it
+        // and require two identical snapshots.
+        refreshVerify = h12NativeReadCarrier ||
+            (restoreIssued && relayRestored && !restoreVerified);
+        if (refreshVerify && !h12NativeReadCarrier) {
+            [self emit:[NSString stringWithFormat:
+                @"KREAD RESTORE_FALLBACK profile=%s exact comparison failed; "
+                @"verifying by refresh", _profile->identifier]];
+        }
         resetCurrent = [self zero64AtAddress:control + 8
                                         error:&resetCurrentError];
         resetLast = [self zero64AtAddress:control error:&resetLastError];
-        if (h12NativeReadCarrier && resetCurrent && resetLast) {
+        if (refreshVerify && resetCurrent && resetLast) {
             // H12's successful native zero program can finish publishing
             // parser bookkeeping after loadModelData returns. Do not sample
             // the rearmed cache in that completion window.
@@ -4121,7 +4147,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         NSData *relayRearmed = resetCurrent && resetLast ?
             HostVMInfo64Copy(1, &hostReturn, &hostCount) : nil;
         controlsRearmed = relayRearmed != nil;
-        if (h12NativeReadCarrier && relayRearmed) {
+        if (refreshVerify && relayRearmed) {
             // The composed restore loads themselves publish fresh H11
             // bookkeeping into +0xa0/+0xa8/+0xc0.  Those words therefore
             // cannot equal the frozen pre-read snapshot.  Resetting the
@@ -4174,7 +4200,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         Hex64(decoded), relayAfter ? Read32(relayAfter, 0x48) : 0,
         relayAfter ? Read32(relayAfter, 0x90) : 0, afterSaved,
         _readPrimeOnly ? @"natural-refresh" :
-            (h12NativeReadCarrier ? @"refresh-verified" : @"exact"),
+            (refreshVerify ? @"refresh-verified" : @"exact"),
         restoreIssued, restoreVerified, restoredSaved, controlsRearmed,
         carrierMs, restoreMs, ElapsedMilliseconds(readStart)]];
 
