@@ -44,6 +44,35 @@ const char *terminus_last_status(void) {
     }
 }
 
+// The last lines the engine logged, for the alert's Copy button.
+static NSMutableArray<NSString *> *gLogTail;
+
+static void NoteLogLine(NSString *line) {
+    @synchronized ([NSFileManager class]) {
+        if (!gLogTail) gLogTail = [NSMutableArray array];
+        [gLogTail addObject:line ?: @""];
+        if (gLogTail.count > 80) {
+            [gLogTail removeObjectsInRange:NSMakeRange(0, gLogTail.count - 80)];
+        }
+    }
+}
+
+const char *terminus_log_tail(void) {
+    static NSString *joined;
+    @synchronized ([NSFileManager class]) {
+        joined = [gLogTail componentsJoinedByString:@"\n"] ?: @"";
+        return joined.UTF8String;
+    }
+}
+
+const char *terminus_last_log_line(void) {
+    static NSString *last;
+    @synchronized ([NSFileManager class]) {
+        last = gLogTail.lastObject ?: @"";
+        return last.UTF8String;
+    }
+}
+
 static void RecordStatus(NSString *status) {
     NSLog(@"[Terminus] %@", status);
     @synchronized ([NSFileManager class]) {
@@ -198,6 +227,7 @@ int terminus_sandbox_escape(void) {
         // the counter is off for exactly that phase.
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
+            NoteLogLine(line);
             if ([line containsString:@"KASLR KERNELCACHE downloading"]) {
                 arm(NO);
             } else if ([line containsString:@"KASLR KERNELCACHE downloaded"] ||

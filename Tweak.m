@@ -732,7 +732,7 @@ static void installHooks(void) {
 #pragma mark - Exploit (silent, background)
 
 // Shown only when the sandbox escape fails; a successful run stays silent.
-static void presentEscapeFailure(NSString *message) {
+static void presentEscapeAlert(NSString *title, NSString *message, int tries) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *window = nil;
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -747,22 +747,42 @@ static void presentEscapeFailure(NSString *message) {
             // The first window is not up yet; try again shortly.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
                            dispatch_get_main_queue(), ^{
-                presentEscapeFailure(message);
+                presentEscapeAlert(title, message, tries);
             });
             return;
         }
         UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"Sandbox escape failed"
+            alertControllerWithTitle:title
                              message:message
                       preferredStyle:UIAlertControllerStyleAlert];
+        __block BOOL answered = NO;
         [alert addAction:[UIAlertAction actionWithTitle:@"Copy"
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                UIPasteboard.generalPasteboard.string = message;
+                answered = YES;
+                const char *tail = terminus_log_tail();
+                UIPasteboard.generalPasteboard.string = (tail && tail[0]) ?
+                    [NSString stringWithFormat:@"%@\n--- log ---\n%s",
+                        message, tail] : message;
             }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK"
-            style:UIAlertActionStyleCancel handler:nil]];
+            style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                answered = YES;
+            }]];
         [top presentViewController:alert animated:YES completion:nil];
+        // UIKit drops a presentation that starts while another controller
+        // is still appearing or going away (the UI-look chooser, Filza's own
+        // startup alerts). Without this the failure stayed invisible.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            if (!answered && tries < 5 && !alert.presentingViewController) {
+                presentEscapeAlert(title, message, tries + 1);
+            }
+        });
     });
+}
+
+static void presentEscapeFailure(NSString *message) {
+    presentEscapeAlert(@"Sandbox escape failed", message, 0);
 }
 
 // The first directory listing runs before access is granted and caches its
@@ -785,7 +805,23 @@ static void reloadFileBrowsers(UIViewController *controller) {
 static BOOL runExploit(void) {
     if (terminus_os_supported()) {
         NSLog(@"[Tweak] iOS 27.0-27.2.1: running Terminus...");
+        // A run that never returns would otherwise leave empty folders and
+        // no message at all.
+        __block BOOL finished = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            if (finished) return;
+            const char *step = terminus_last_log_line();
+            presentEscapeAlert(@"Sandbox escape is still running",
+                [NSString stringWithFormat:
+                    @"It has not finished after 5 minutes.\nLast step: %s\n"
+                    @"Keep the app open. If nothing changes, reboot the "
+                    @"device, wait about two minutes after unlocking, then "
+                    @"open the app again.", (step && step[0]) ? step : "none"],
+                0);
+        });
         int tret = terminus_sandbox_escape();
+        dispatch_async(dispatch_get_main_queue(), ^{ finished = YES; });
         NSLog(@"[Tweak] terminus_sandbox_escape returned %d", tret);
         if (tret != 0) {
             const char *status = terminus_last_status();

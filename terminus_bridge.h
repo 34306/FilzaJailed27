@@ -28,4 +28,11 @@ int terminus_sandbox_escape(void);
 // when nothing has run yet. Used to tell the user why a run failed.
 const char *terminus_last_status(void);
 
+// The last 80 lines the engine logged in this process, newline-separated.
+// Copied to the pasteboard with the failure text so a report carries them.
+const char *terminus_log_tail(void);
+
+// The engine's most recent log line ("" before the first one).
+const char *terminus_last_log_line(void);
+
 #endif
