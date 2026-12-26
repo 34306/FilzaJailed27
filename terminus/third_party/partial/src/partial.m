@@ -28,7 +28,7 @@
         self->_url = url;
         NSURLSessionConfiguration* configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
         configuration.timeoutIntervalForRequest = 60;
-        configuration.timeoutIntervalForResource = 180;
+        configuration.timeoutIntervalForResource = 600;
         self->_session = [NSURLSession sessionWithConfiguration:configuration];
 
         NSError* _error = [self _getMetadata];
@@ -74,7 +74,7 @@
     [task resume];
 
     if (dispatch_semaphore_wait(semaphore,
-            dispatch_time(DISPATCH_TIME_NOW, 185 * NSEC_PER_SEC)) != 0) {
+            dispatch_time(DISPATCH_TIME_NOW, 605 * NSEC_PER_SEC)) != 0) {
         [task cancel];
         taskError = [NSError errorWithDomain:NSURLErrorDomain
                                          code:NSURLErrorTimedOut

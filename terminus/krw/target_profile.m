@@ -286,75 +286,6 @@ static const KRWTargetProfile kProfiles[] = {
         .zeroMapCount = 1,
     },
     {
-        // A13 (iPhone12,8). Same H12 ANE generation as iPhone12,1; all
-        // offsets below are derived from the exact raw 24A446 kernelcache.
-        .identifier = "iphone12,8-24A446",
-        .machine = "iPhone12,8",
-        .build = "24A446",
-        .capabilities = KRWCapabilityBootKCRead |
-            KRWCapabilityBootKCWrite |
-            KRWCapabilityUnalignedBufferIO |
-            KRWCapabilityExactRelayRestore |
-            KRWCapabilityTransientZeroWrite |
-            KRWCapabilityArbitraryMappedRead |
-            KRWCapabilityArbitraryMappedWrite |
-            KRWCapabilityCrossQwordIO |
-            KRWCapabilityCrossPageIO |
-            KRWCapabilityNeighborPreserving |
-            KRWCapabilityPersistentLifecycle,
-        .staticKernelBase = 0xfffffff00700c000ULL,
-        .imageSize = 0x3f0c000ULL,
-        .traceRingBase = 0xfffffff00aed8b80ULL,
-        .traceRingCounter = 0xfffffff00aef0b80ULL,
-        // Exact-build kernel __DATA,__bss ends at 0xfffffff00acc4cc8 while
-        // its writable segment ends at 0xfffffff00acc8000.  Use the final
-        // page-aligned 0x3000 bytes of that linker padding.
-        .scratchBase = 0xfffffff00acc5000ULL,
-        .scratchSize = 0x3000ULL,
-        .textExecBase = 0xfffffff00a0d4000ULL,
-        .textExecProbeSize = 0x100000ULL,
-        // host_statistics64 cache table is at 0xfffffff00abf80c8, stride
-        // 0x28.  Entry 1 (HOST_VM_INFO64) stores its data pointer to
-        // 0xfffffff00ac8d650; the table's fixups give the bulk entries.
-        .hostVMInfo64ControlBase = 0xfffffff00abf80f0ULL,
-        .hostVMInfo64DataBase = 0xfffffff00ac8d650ULL,
-        .hostVMInfo64Size = 0x1a0,
-        // Flavor 3 selects table index 7; flavor 5 selects index 2.
-        .bulkReadControlBase = 0xfffffff00abf81e0ULL,
-        .bulkReadDataBase = 0xfffffff00ac8d8ecULL,
-        .bulkReadFlavor = 3,
-        .bulkReadCount = 4,
-        .bulkReadAckControlBase = 0xfffffff00abf8118ULL,
-        .bulkReadAckDataBase = 0xfffffff00ac8d7f0ULL,
-        .bulkReadAckFlavor = 5,
-        .bulkReadAckCount = 12,
-        // H12 uses the same legacy pair as iPhone12,1, with planes 235/236.
-        .readPostObjectLinkOffset = 0,
-        .readSinkLowPlane = 235,
-        .readSinkHighPlane = 236,
-        .hwxCPUSubtype = 3,
-        .readTemplate = "read_h12_template",
-        .readTemplateSize = 65536,
-        .readTemplateSHA256 =
-            "d877368e572f5f2fb95f4a4597ad199b2cae84e4f7d574418e3272fc045bd20b",
-        .writeTemplate = "write_max_template",
-        .writeTemplateSize = 81920,
-        .writeTemplateSHA256 =
-            "e42142a4703dc6f575eda8ce3b3044a77a4b35b51b22a731455c3585d188e280",
-        .writeLowPlane = 91,
-        .writeHighPlane = 92,
-        .exactBindVectorOffset = 0x160,
-        .exactWriteTemplate = "write_exact6_template",
-        .exactWriteTemplateSize = 81920,
-        .exactWriteTemplateSHA256 =
-            "8c176a4379c7c7ad30558ba5452c3f1f573f7b3bb430ddff48ae14a08cc8b636",
-        .zeroTemplate = "zero_h12_template",
-        .zeroTemplateSize = 65536,
-        .zeroTemplateSHA256 =
-            "f2bd0dbb4838a10763c8ba381cbedc551528b7c7dc40f285e0e1fd6e2fad16dc",
-        .zeroMapCount = 1,
-    },
-    {
         // A20 Pro (iPhone19,2) on 27.0.1.  Every kernel address below comes
         // from the exact 24A446 arm64e.x1 release kernelcache.  The H16 ANE
         // parser's complete caller chain retains the H18 carrier geometry:
@@ -594,14 +525,23 @@ const KRWTargetProfile *KRWTargetProfileFromPatchfinder(
     }
 
     if (family == KRWCarrierFamilyAutomatic) {
-        // A16 still reports H11, but its 237/238 sink cannot use the sealed
-        // H12 carrier's 235/236 maps. Select by the derived geometry too.
-        if (strstr(k->aneInterface, "AppleH11ANEInterface") &&
-            k->readSinkLowPlane == 235) {
+        // The carrier follows the frame geometry, not the chip: the driver
+        // code is the same on every chip of one build. On the 237/238 sink
+        // (27.0.x) only the two-map zero carrier ends in the post-store
+        // reject; the single-map one loads to completion there (seen on
+        // iPad16,3 24A446) and the sealed H12 carrier has 235/236 maps.
+        if (k->readSinkLowPlane == 237) {
+            family = KRWCarrierFamilyH18;
+        } else if (strstr(k->aneInterface, "AppleH11ANEInterface") &&
+                   hwxCPUSubtype == 3) {
+            // The H12 carriers are native A13 artifacts. Retargeted to a
+            // newer chip of the same interface the ANE refuses them
+            // (iPhone15,4 24B156: error 57, underlying 0x17).
             family = KRWCarrierFamilyH12;
         } else {
-            family = hwxCPUSubtype == 7 ? KRWCarrierFamilyH16 :
-                KRWCarrierFamilyH18;
+            // 235/236 sink: the single-map carrier is the one that has run
+            // on this driver code (iPad16,1 24B156).
+            family = KRWCarrierFamilyH16;
         }
     }
 

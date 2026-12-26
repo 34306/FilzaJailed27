@@ -103,27 +103,60 @@ static const NSInteger kMaximumUnfinishedAttempts = 2;
 
 int terminus_sandbox_escape(void) {
     @autoreleasepool {
+        // "<count> <build stamp>": a new build of the tweak starts from zero,
+        // so an update is never locked out by an older build's failures.
         NSURL *attemptsURL = StateURL(@".terminus_attempts");
-        NSInteger attempts = [[NSString stringWithContentsOfURL:attemptsURL
-            encoding:NSUTF8StringEncoding error:nil] integerValue];
+        NSString *stamp = @(__DATE__ "_" __TIME__);
+        stamp = [stamp stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+        NSArray<NSString *> *saved = [[[NSString
+            stringWithContentsOfURL:attemptsURL encoding:NSUTF8StringEncoding
+                              error:nil] stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet]
+            componentsSeparatedByString:@" "];
+        NSInteger attempts = (saved.count == 2 && [saved[1] isEqual:stamp]) ?
+            saved[0].integerValue : 0;
         if (attempts >= kMaximumUnfinishedAttempts) {
             RecordStatus([NSString stringWithFormat:
                 @"disabled: %ld earlier runs did not finish. Delete "
                 @"Documents/.terminus_attempts to try again.", (long)attempts]);
             return -10;
         }
-        [[NSString stringWithFormat:@"%ld\n", (long)attempts + 1]
-            writeToURL:attemptsURL atomically:YES encoding:NSUTF8StringEncoding
-                 error:nil];
+        void (^arm)(BOOL) = ^(BOOL armed) {
+            if (armed) {
+                [[NSString stringWithFormat:@"%ld %@\n", (long)attempts + 1,
+                    stamp] writeToURL:attemptsURL atomically:YES
+                             encoding:NSUTF8StringEncoding error:nil];
+            } else {
+                [NSFileManager.defaultManager removeItemAtURL:attemptsURL
+                                                        error:nil];
+            }
+        };
+        arm(YES);
 
+        // Closing the app during the kernelcache download is not a crash:
+        // the counter is off for exactly that phase.
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
+            if ([line containsString:@"KASLR KERNELCACHE downloading"]) {
+                arm(NO);
+            } else if ([line containsString:@"KASLR KERNELCACHE downloaded"] ||
+                       [line containsString:@"KASLR KERNELCACHE download failed"]) {
+                arm(YES);
+            }
         };
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
         if (status != KRWStatusOK) {
-            RecordStatus([NSString stringWithFormat:@"krw_init failed (%d): %@",
-                status, krw_last_error()]);
+            NSString *build = SysctlString("kern.osversion") ?: @"";
+            unichar last = build.length ?
+                [build characterAtIndex:build.length - 1] : 0;
+            // Beta builds end in a lowercase letter; their ANE driver is laid
+            // out differently and has no carrier.
+            NSString *hint = (last >= 'a' && last <= 'z') ?
+                @"\nThis is a beta build. Only the 27.0-27.2.1 releases are "
+                @"supported." : @"";
+            RecordStatus([NSString stringWithFormat:
+                @"krw_init failed (%d): %@%@", status, krw_last_error(), hint]);
             // A clean refusal (unsupported geometry, no network for the
             // kernelcache, ...) is not a crash.
             [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];

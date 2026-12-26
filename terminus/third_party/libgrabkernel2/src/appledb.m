@@ -169,6 +169,58 @@ static NSString *getFirmwareURLFromDirect(NSString *osStr, NSString *build, NSSt
     return firmwareURL;
 }
 
+// Every usable link for the device, restore images before full OTA images.
+static void appendCandidates(NSMutableArray<NSDictionary *> *out, NSArray<NSDictionary<NSString *, id> *> *sources,
+                             NSString *modelIdentifier) {
+    for (NSString *type in @[@"ipsw", @"ota"]) {
+        for (NSDictionary<NSString *, id> *source in sources) {
+            if (![source isKindOfClass:NSDictionary.class] || ![source[@"type"] isEqual:type]) continue;
+            if (![source[@"deviceMap"] containsObject:modelIdentifier]) continue;
+            if ([type isEqualToString:@"ota"] && source[@"prerequisiteBuild"]) continue;
+            for (NSDictionary<NSString *, id> *link in source[@"links"]) {
+                NSURL *url = [NSURL URLWithString:link[@"url"]];
+                if (!url || [hostsNeedingAuth containsObject:url.host] || ![link[@"active"] boolValue]) continue;
+                [out addObject:@{@"url": link[@"url"], @"ota": @([type isEqualToString:@"ota"])}];
+            }
+        }
+    }
+}
+
+// Second index, used when AppleDB cannot be reached or has no entry.
+static void appendIPSWMeCandidate(NSMutableArray<NSDictionary *> *out, NSString *build, NSString *modelIdentifier) {
+    NSString *api = [NSString stringWithFormat:@"https://api.ipsw.me/v4/ipsw/%@/%@", modelIdentifier, build];
+    NSError *error = nil;
+    NSData *data = makeSynchronousRequest(api, &error);
+    if (!data) {
+        ERRLOG("ipsw.me lookup failed: %s\n", error.localizedDescription.UTF8String);
+        return;
+    }
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    NSString *url = [json isKindOfClass:NSDictionary.class] ? json[@"url"] : nil;
+    if ([url isKindOfClass:NSString.class] && url.length) {
+        [out addObject:@{@"url": url, @"ota": @NO}];
+    }
+}
+
+NSArray<NSDictionary *> *getFirmwareCandidatesFor(NSString *osStr, NSString *build, NSString *modelIdentifier) {
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    NSError *error = nil;
+    NSData *data = makeSynchronousRequest(apiURLForBuild(osStr, build), &error);
+    if (!data) {
+        ERRLOG("AppleDB lookup failed: %s\n", error.localizedDescription.UTF8String);
+    } else {
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+        if ([json isKindOfClass:NSDictionary.class] && [json[@"sources"] isKindOfClass:NSArray.class]) {
+            appendCandidates(candidates, json[@"sources"], modelIdentifier);
+        }
+        if (!candidates.count) {
+            ERRLOG("AppleDB lists no firmware for %s %s\n", modelIdentifier.UTF8String, build.UTF8String);
+        }
+    }
+    if (!candidates.count) appendIPSWMeCandidate(candidates, build, modelIdentifier);
+    return candidates;
+}
+
 NSString *getFirmwareURLFor(NSString *osStr, NSString *build, NSString *modelIdentifier, bool *isOTA) {
     NSString *firmwareURL = getFirmwareURLFromDirect(osStr, build, modelIdentifier, isOTA);
     if (!firmwareURL) {

@@ -3,6 +3,8 @@
 #import "kaslr_slide.h"
 #import "kpf.h"
 #import "grabkernel.h"
+
+extern NSString *grabkernel_last_error(void);
 #import "hwx_layout.h"
 #import "libkrw_conformance.h"
 #import "transport.h"
@@ -836,6 +838,7 @@ static BOOL RelayBytesEqual(NSData *left, NSData *right,
     BOOL _profileIsDerived;
     KPFResult _patchfinder;
     BOOL _havePatchfinder;
+    NSString *_kernelcacheFailure;
     BOOL _zeroRedirectScratchReady;
     BOOL _readContextReady;
     uint64_t _readContextEnvelope;
@@ -1203,7 +1206,11 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     uint64_t start = mach_absolute_time();
     NSString *path = [self exactKernelcachePathForMachine:machine build:build];
     if (!path.length) {
-        return [self fail:@"KPF: exact-build kernelcache is unavailable"
+        return [self fail:[NSString stringWithFormat:
+            @"KPF: exact-build kernelcache is unavailable (%@). Check the "
+            @"network, turn off VPN or DNS profiles that block Apple update "
+            @"servers, then reopen the app",
+            _kernelcacheFailure.length ? _kernelcacheFailure : @"no detail"]
                      code:11 error:error];
     }
     NSDictionary *attributes =
@@ -1285,12 +1292,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     BOOL force = [arguments containsObject:@"--kpf"];
     if (staticProfile && !force) {
         _profile = staticProfile;
-        NSString *path = self.bundledKernelcachePath;
-        if (!path.length &&
-            [NSFileManager.defaultManager
-                fileExistsAtPath:self.kernelcacheCacheURL.path]) {
-            path = self.kernelcacheCacheURL.path;
-        }
+        // The KASLR step needs this image anyway; fetching it here also
+        // gives the static row its process layout on the first launch.
+        NSString *path = [self exactKernelcachePathForMachine:machine
+                                                        build:build];
         KPFResult check;
         NSError *ignored = nil;
         if (path.length &&
@@ -1375,6 +1380,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     NSString *board = SysctlString("hw.target");
     if (!board.length) {
         [self emit:@"KASLR KERNELCACHE download unavailable: hw.target is hidden"];
+        _kernelcacheFailure = @"hw.target is hidden";
         return NO;
     }
     NSString *os = [machine.lowercaseString hasPrefix:@"ipad"] ?
@@ -1382,15 +1388,29 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     [self emit:[NSString stringWithFormat:
         @"KASLR KERNELCACHE downloading exact %@/%@ image (board=%@)",
         machine, build, board]];
-    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-    BOOL downloaded = grab_kernelcache_for(os, build, machine, board, url.path);
+    BOOL downloaded = NO;
     NSNumber *size = nil;
-    [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-    if (!downloaded || size.unsignedLongLongValue < (1ULL << 20)) {
+    for (unsigned attempt = 0; attempt < 2 && !downloaded; ++attempt) {
+        if (attempt) sleep(2);
         [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-        [self emit:@"KASLR KERNELCACHE download failed"];
+        downloaded = grab_kernelcache_for(os, build, machine, board, url.path);
+        size = nil;
+        [url removeAllCachedResourceValues];
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+        if (downloaded && size.unsignedLongLongValue < (1ULL << 20)) {
+            downloaded = NO;
+            _kernelcacheFailure = @"the downloaded image is truncated";
+        } else if (!downloaded) {
+            _kernelcacheFailure = grabkernel_last_error();
+        }
+    }
+    if (!downloaded) {
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        [self emit:[NSString stringWithFormat:
+            @"KASLR KERNELCACHE download failed: %@", _kernelcacheFailure]];
         return NO;
     }
+    _kernelcacheFailure = nil;
     [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     [self emit:[NSString stringWithFormat:
         @"KASLR KERNELCACHE downloaded %llu bytes path=%@",
@@ -1741,9 +1761,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                         fileExistsAtPath:cacheURL.path] &&
                     ![self downloadKernelcacheToURL:cacheURL
                                             machine:machine build:build]) {
-                    return [self fail:
-                        @"could not download the exact-build kernelcache"
-                                     code:12 error:error];
+                    return [self fail:[NSString stringWithFormat:
+                        @"could not download the exact-build kernelcache (%@)",
+                        _kernelcacheFailure.length ? _kernelcacheFailure :
+                            @"no detail"] code:12 error:error];
                 }
                 kernelcachePath = cacheURL.path;
                 [self emit:[NSString stringWithFormat:
