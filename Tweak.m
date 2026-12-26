@@ -7,6 +7,7 @@
 #include "kexploit/kutils.h"
 #include "sandbox_escape.h"
 #include "apfs_own.h"
+#include "terminus_bridge.h"
 
 #pragma mark - Root Helper Hooks
 
@@ -452,7 +453,7 @@ static void hook_didSelectItem(id self, SEL _cmd, id browserView, id indexPath) 
 
 // Suppress "Main binary was modified" and "Not activated" alerts.
 // +[TGAlertController showAlertWithTitle:text:cancelButton:otherButtons:completion:]
-// checks the text parameter; if it's the integrity/activation alert, swallow it.
+// checks the text parameter; if it's the "binary was modified" integrity alert, swallow it.
 static IMP orig_showAlert = NULL;
 static id hook_showAlertWithTitle(id self, SEL _cmd, id title, id text, id cancelButton, id otherButtons, id completion) {
     NSString *textStr = text;
@@ -467,17 +468,118 @@ static id hook_showAlertWithTitle(id self, SEL _cmd, id title, id text, id cance
     return ((id(*)(id,SEL,id,id,id,id,id))orig_showAlert)(self, _cmd, title, text, cancelButton, otherButtons, completion);
 }
 
-// Suppress activation nag: -[NewActivationViewController viewDidLoad]
-// Just dismiss the VC immediately so the user never sees it.
-static IMP orig_activationViewDidLoad = NULL;
-static void hook_activationViewDidLoad(id self, SEL _cmd) {
-    // Call original to set up the VC, then immediately dismiss
-    ((void(*)(id,SEL))orig_activationViewDidLoad)(self, _cmd);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        ((void(*)(id,SEL,BOOL,id))objc_msgSend)(self,
-            NSSelectorFromString(@"dismissViewControllerAnimated:completion:"), NO, nil);
-    });
-    NSLog(@"[Tweak] Suppressed activation nag");
+#pragma mark - Tweak state files
+
+// <container>/Library/FilzaJailed: small plists owned by the tweak. They are
+// inside the container, so they are readable before the sandbox is opened.
+static NSString *tweakStatePath(NSString *name) {
+    NSString *library = [NSSearchPathForDirectoriesInDomains(
+        NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *directory = [library stringByAppendingPathComponent:@"FilzaJailed"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory
+                              withIntermediateDirectories:YES
+                                               attributes:nil error:nil];
+    return [directory stringByAppendingPathComponent:name];
+}
+
+#pragma mark - Activation (device serial for Filza's own licensing)
+
+// Filza activates per device: it asks its root helper for the serial number
+// and UDID ("device-info"), sends them to tigisoftware.com and stores the
+// signed answer. Without the helper the serial is "UNKNOWN", so a purchased
+// license can never be activated. Nothing about the license check is
+// changed here; the tweak only answers "device-info" with the real values.
+//
+// Sources, readable once the sandbox is open:
+//   serial  /var/mobile/Library/Logs/AppleSupport/general.log  ("serial":"…")
+//   UDID    com.apple.appstored ArcadeDeviceGUID (same string as the UDID)
+// The last values found are kept in device.plist so that launches which
+// start before the sandbox is open still report the right serial.
+
+static NSString *readDeviceSerial(void) {
+    NSString *log = [NSString stringWithContentsOfFile:
+        @"/var/mobile/Library/Logs/AppleSupport/general.log"
+        encoding:NSUTF8StringEncoding error:nil];
+    if (!log) return nil;
+    NSRegularExpression *pattern = [NSRegularExpression
+        regularExpressionWithPattern:@"\"serial\"\\s*:\\s*\"([A-Z0-9]{8,16})\""
+                             options:0 error:nil];
+    NSTextCheckingResult *match = [pattern firstMatchInString:log options:0
+        range:NSMakeRange(0, MIN(log.length, (NSUInteger)1024))];
+    return match ? [log substringWithRange:[match rangeAtIndex:1]] : nil;
+}
+
+static NSString *readDeviceUDID(void) {
+    NSDictionary *store = [NSDictionary dictionaryWithContentsOfFile:
+        @"/var/mobile/Library/Preferences/com.apple.appstored.plist"];
+    NSString *value = store[@"ArcadeDeviceGUID"];
+    if (![value isKindOfClass:[NSString class]]) return nil;
+    NSRegularExpression *pattern = [NSRegularExpression
+        regularExpressionWithPattern:@"^([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-f]{40})$"
+                             options:0 error:nil];
+    return [pattern numberOfMatchesInString:value options:0
+        range:NSMakeRange(0, value.length)] ? value : nil;
+}
+
+static NSDictionary *deviceInfoForActivation(void) {
+    NSString *cachePath = tweakStatePath(@"device.plist");
+    NSMutableDictionary *info = [NSMutableDictionary
+        dictionaryWithDictionary:[NSDictionary dictionaryWithContentsOfFile:cachePath] ?: @{}];
+    NSString *serial = readDeviceSerial();
+    NSString *udid = readDeviceUDID();
+    BOOL changed = NO;
+    if (serial && ![info[@"__s"] isEqual:serial]) { info[@"__s"] = serial; changed = YES; }
+    if (udid && ![info[@"__u"] isEqual:udid]) { info[@"__u"] = udid; changed = YES; }
+    if (changed) [info writeToFile:cachePath atomically:YES];
+    return info.count ? info : nil;
+}
+
+// -[TGRootFileManager getDeviceInfo] -> @{@"__s": serial, @"__u": udid}
+static id hook_getDeviceInfo(id self, SEL _cmd) {
+    return deviceInfoForActivation();
+}
+
+#pragma mark - Look choice (new / classic) kept in a file
+
+// Filza 5 asks "new look or classic look" when it finds no LookChosen flag.
+// The choice is mirrored into look.plist; when the flag is missing but the
+// file exists, the saved look is applied again instead of asking.
+
+static IMP orig_applyLook = NULL;
+static void hook_applyLook(id self, SEL _cmd, BOOL newLook) {
+    ((void(*)(id,SEL,BOOL))orig_applyLook)(self, _cmd, newLook);
+    [@{@"newLook": @(newLook)} writeToFile:tweakStatePath(@"look.plist") atomically:YES];
+    NSLog(@"[Tweak] look saved: %@", newLook ? @"new" : @"classic");
+}
+
+static IMP orig_shouldAskForLook = NULL;
+static BOOL hook_shouldAskForLook(id self, SEL _cmd) {
+    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:tweakStatePath(@"look.plist")];
+    NSNumber *newLook = saved[@"newLook"];
+    if (![newLook isKindOfClass:[NSNumber class]]) {
+        // Nothing saved yet: let Filza decide (it may ask once).
+        return ((BOOL(*)(id,SEL))orig_shouldAskForLook)(self, _cmd);
+    }
+    id defaults = ((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"TGUserDefaults"),
+        NSSelectorFromString(@"standardUserDefaults"));
+    id chosen = ((id(*)(id,SEL,id))objc_msgSend)(defaults,
+        NSSelectorFromString(@"objectForKey:"), @"LookChosen");
+    if (!chosen) {
+        // The flag was lost: restore the look the way Filza's own handler does.
+        Class preferences = NSClassFromString(@"TGPreferences");
+        ((void(*)(id,SEL,BOOL))objc_msgSend)(preferences,
+            NSSelectorFromString(@"applyLook:"), newLook.boolValue);
+        ((void(*)(id,SEL,id,id))objc_msgSend)(defaults,
+            NSSelectorFromString(@"setObject:forKey:"), @YES, @"LookChosen");
+        ((BOOL(*)(id,SEL))objc_msgSend)(defaults, NSSelectorFromString(@"synchronize"));
+        id themes = ((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"ThemeManager"),
+            NSSelectorFromString(@"sharedInstance"));
+        if ([themes respondsToSelector:NSSelectorFromString(@"reloadIconTheme")]) {
+            ((void(*)(id,SEL))objc_msgSend)(themes, NSSelectorFromString(@"reloadIconTheme"));
+        }
+        NSLog(@"[Tweak] look restored from file: %@", newLook.boolValue ? @"new" : @"classic");
+    }
+    return NO;
 }
 
 #pragma mark - Auto-chown app bundles on navigate
@@ -503,7 +605,12 @@ static NSString *app_root_for_path(NSString *path) {
     return nil;
 }
 
+// apfs_own writes through the Darksword kernel primitive. On the Terminus
+// path (iOS 27.0 - 27.2.1) that primitive is never set up.
+static BOOL g_legacy_krw_ready = NO;
+
 static void ensure_app_chowned_async(NSString *path) {
+    if (!g_legacy_krw_ready) return;
     NSString *appRoot = app_root_for_path(path);
     if (!appRoot) return;
 
@@ -566,7 +673,8 @@ static void installHooks(void) {
         if (m) { orig_unZipFilePassword = method_getImplementation(m); method_setImplementation(m, (IMP)hook_unZipFilePassword); }
     }
 
-    // License/integrity bypass
+    // The injected load command changes the main binary, which Filza reports
+    // as "binary was modified"; that one alert is not shown.
     Class alertCtrl = NSClassFromString(@"TGAlertController");
     if (alertCtrl) {
         Class alertMeta = object_getClass(alertCtrl);
@@ -577,13 +685,27 @@ static void installHooks(void) {
                 (IMP)hook_showAlertWithTitle, "@@:@@@@@");
         }
     }
-    Class activationVC = NSClassFromString(@"NewActivationViewController");
-    if (activationVC) {
-        Method m = class_getInstanceMethod(activationVC, @selector(viewDidLoad));
-        if (m) {
-            orig_activationViewDidLoad = method_getImplementation(m);
-            method_setImplementation(m, (IMP)hook_activationViewDidLoad);
-        }
+    // Activation follows Filza's own design: the activation screen is left
+    // alone and "device-info" is answered with the real serial and UDID.
+    if (rfm) {
+        Method info = class_getInstanceMethod(rfm, NSSelectorFromString(@"getDeviceInfo"));
+        if (info) method_setImplementation(info, (IMP)hook_getDeviceInfo);
+    }
+
+    // Look choice persistence (Filza 5).
+    Class preferences = NSClassFromString(@"TGPreferences");
+    Method applyLook = preferences ?
+        class_getClassMethod(preferences, NSSelectorFromString(@"applyLook:")) : NULL;
+    if (applyLook) {
+        orig_applyLook = method_getImplementation(applyLook);
+        method_setImplementation(applyLook, (IMP)hook_applyLook);
+    }
+    Class appDelegate = NSClassFromString(@"AppDelegate");
+    Method askLook = appDelegate ?
+        class_getInstanceMethod(appDelegate, NSSelectorFromString(@"shouldAskForLook")) : NULL;
+    if (askLook && applyLook) {
+        orig_shouldAskForLook = method_getImplementation(askLook);
+        method_setImplementation(askLook, (IMP)hook_shouldAskForLook);
     }
 
     // Apps Manager fixes
@@ -610,12 +732,20 @@ static void installHooks(void) {
 #pragma mark - Exploit (silent, background)
 
 static void runExploit(void) {
+    if (terminus_os_supported()) {
+        NSLog(@"[Tweak] iOS 27.0-27.2.1: running Terminus...");
+        int tret = terminus_sandbox_escape();
+        NSLog(@"[Tweak] terminus_sandbox_escape returned %d", tret);
+        return;
+    }
+
     NSLog(@"[Tweak] Running kexploit...");
     int kret = kexploit_opa334();
     if (kret != 0) {
         NSLog(@"[Tweak] kexploit failed: %d", kret);
         return;
     }
+    g_legacy_krw_ready = YES;
 
     NSLog(@"[Tweak] kexploit succeeded, escaping sandbox...");
     uint64_t self_proc_addr = proc_self();
@@ -641,6 +771,13 @@ __attribute__((constructor)) void TweakInit(void) {
     if (fd >= 0) {
         close(fd); unlink("/var/mobile/.sbx_check");
         NSLog(@"[Tweak] Sandbox already escaped");
+        return;
+    }
+
+    // iOS 27.0-27.2.1: tokens issued earlier in this boot open the sandbox
+    // again without touching the kernel.
+    if (terminus_os_supported() && terminus_consume_cached_tokens()) {
+        NSLog(@"[Tweak] Sandbox escaped with cached Terminus tokens");
         return;
     }
 
