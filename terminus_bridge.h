@@ -42,6 +42,14 @@ int terminus_take_ownership(NSArray<NSString *> *paths);
 // Same mechanism with an explicit owner and group ((gid_t)-1 keeps the
 // group); used to hand an item back.
 int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group);
+
+// Same, one path at a time inside a single kernel session: `next` is asked
+// for the next path after the previous one has been handled, until it
+// returns nil.
+int terminus_take_ownership_stepwise(NSString *(^next)(void));
+
+// Why the last ownership change failed in the kernel engine; empty if none.
+const char *terminus_ownership_error(void);
 #endif
 
 // The engine's most recent log line ("" before the first one).
