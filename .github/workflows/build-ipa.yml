@@ -1,0 +1,47 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          brew install ldid
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
+          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/theos/bin/install-sdk" latest
+
+      - name: Build tweak
+        run: make -j"$(sysctl -n hw.ncpu)"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          # Filza 5.0.1 base IPA already has the dylib load command injected
+          curl -fsSL -o base.ipa https://github.com/34306/FilzaJailed27/releases/download/3.4/FilzaJailed27.ipa
+          rm -rf ipa && mkdir ipa
+          unzip -q base.ipa -d ipa
+          dylib=$(find .theos/obj -maxdepth 2 -name FilzaApplySandboxExt.dylib -print -quit)
+          cp "$dylib" ipa/Payload/Filza.app/Frameworks/FilzaApplySandboxExt.dylib
+          codesign --force --sign - ipa/Payload/Filza.app/Frameworks/FilzaApplySandboxExt.dylib
+          codesign --force --deep --sign - ipa/Payload/Filza.app
+          codesign --verify --deep --strict --verbose=2 ipa/Payload/Filza.app
+          (cd ipa && zip -qr ../FilzaJailed27.ipa Payload)
+          rm base.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FilzaJailed27-ipa
+          path: FilzaJailed27.ipa
+          if-no-files-found: error
