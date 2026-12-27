@@ -8,6 +8,9 @@
 #include "sandbox_escape.h"
 #include "apfs_own.h"
 #include "terminus_bridge.h"
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 
 #pragma mark - Root Helper Hooks
 
@@ -633,6 +636,251 @@ static id hook_contentsOfDirectory(id self, SEL _cmd, id path, NSError **error) 
     return ((id(*)(id,SEL,id,NSError**))orig_contentsOfDirectory)(self, _cmd, path, error);
 }
 
+#pragma mark - Ownership on demand (iOS 27.0 - 27.2.1)
+
+// The sandbox escape opens the sandbox only; files of root or _installd are
+// still protected by Unix permissions, and the process credential cannot be
+// changed (it lives in read-only kernel memory). Instead, right before Filza
+// creates, replaces, moves, deletes or re-attributes something it may not
+// modify, the items in the way are handed to the current user in the APFS
+// inode. Nothing happens for paths that are already writable.
+
+enum {
+    OwnItem = 1 << 0,    // the path itself, if it exists
+    OwnParent = 1 << 1,  // its nearest existing ancestor directory
+    OwnTree = 1 << 2,    // the path and every directory below it
+    OwnAlways = 1 << 3,  // attribute changes need ownership, not write access
+};
+
+typedef struct {
+    const char *selector;
+    int roles[2];        // for the first and second path argument
+    int pathIndex[2];    // argument positions (0-based, after self/_cmd), -1 = none
+    int flagsIndex;      // open(2) flags argument, -1 = none
+} OwnSpec;
+
+static const OwnSpec kOwnSpecs[] = {
+    {"createDirectoryAtPath:withIntermediateDirectories:attributes:error:", {OwnParent}, {0, -1}, -1},
+    {"createDirectoryAtURL:withIntermediateDirectories:attributes:error:", {OwnParent}, {0, -1}, -1},
+    {"createFileAtPath:contents:attributes:", {OwnParent | OwnItem}, {0, -1}, -1},
+    {"createSymbolicLinkAtPath:withDestinationPath:error:", {OwnParent}, {0, -1}, -1},
+    {"createSymbolicLinkAtURL:withDestinationURL:error:", {OwnParent}, {0, -1}, -1},
+    {"createHardLinkAtPath:withDestinationPath:error:", {OwnParent}, {0, -1}, -1},
+    {"moveItemAtPath:toPath:error:", {OwnParent | OwnItem, OwnParent | OwnItem}, {0, 1}, -1},
+    {"moveItemAtURL:toURL:error:", {OwnParent | OwnItem, OwnParent | OwnItem}, {0, 1}, -1},
+    {"moveItemAtPathEx:toPath:error:", {OwnParent | OwnItem, OwnParent | OwnItem}, {0, 1}, -1},
+    {"moveItemAtURLEx:toURL:error:", {OwnParent | OwnItem, OwnParent | OwnItem}, {0, 1}, -1},
+    {"asyncMoveItemAtURL:toURL:completion:", {OwnParent | OwnItem, OwnParent | OwnItem}, {0, 1}, -1},
+    {"asyncMoveItemAtURLEx:toURL:completion:", {OwnParent | OwnItem, OwnParent | OwnItem}, {0, 1}, -1},
+    {"renameExclusiveAtPath:toPath:", {OwnParent | OwnItem, OwnParent}, {0, 1}, -1},
+    {"copyItemAtPath:toPath:error:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"copyItemAtURL:toURL:error:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"copyItemAtPathEx:toPath:error:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"copyItemAtURLEx:toURL:error:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"asyncCopyItemAtURL:toURL:completion:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"asyncCopyItemAtURLEx:toURL:completion:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"copyReplacingItemAtPath:toPath:exists:error:", {OwnParent | OwnItem}, {1, -1}, -1},
+    {"mergeFolderAtURL:intoURL:error:option:", {OwnParent | OwnTree}, {1, -1}, -1},
+    {"removeItemAtPath:error:", {OwnParent | OwnTree}, {0, -1}, -1},
+    {"removeItemAtURL:error:", {OwnParent | OwnTree}, {0, -1}, -1},
+    {"removeItemAtPathEx:error:", {OwnParent | OwnTree}, {0, -1}, -1},
+    {"removeItemAtURLEx:error:", {OwnParent | OwnTree}, {0, -1}, -1},
+    {"unlink:", {OwnParent}, {0, -1}, -1},
+    {"rmdir:", {OwnParent}, {0, -1}, -1},
+    {"mkdir:mode:", {OwnParent}, {0, -1}, -1},
+    {"setAttributes:ofItemAtPath:error:", {OwnItem | OwnAlways}, {1, -1}, -1},
+    {"setAttributesEx:ofItemAtPath:error:", {OwnItem | OwnAlways}, {1, -1}, -1},
+    {"setChown:addChmod:path:error:", {OwnItem | OwnAlways}, {2, -1}, -1},
+    {"setExtendedAttributes:ofItemAtPath:error:", {OwnItem}, {1, -1}, -1},
+    {"setxattr:name:value:position:option:", {OwnItem}, {0, -1}, -1},
+    {"setTagValue:forItemAtPath:", {OwnItem}, {1, -1}, -1},
+    {"replaceFileAtPath:withData:", {OwnParent | OwnItem}, {0, -1}, -1},
+    {"openFile:withFlags:", {OwnParent | OwnItem}, {0, -1}, 1},
+    {"fileDescriptorForFileAtPath:withFlags:andModes:", {OwnParent | OwnItem}, {0, -1}, 1},
+    {"writeToFilePrivileged:atomically:", {OwnParent | OwnItem}, {0, -1}, -1},
+};
+
+static NSMapTable *g_own_originals;   // Method -> NSValue(IMP)
+static NSMapTable *g_own_specs;       // Method -> NSValue(const OwnSpec *)
+static NSMutableSet<NSString *> *g_own_refused;
+static const NSUInteger kOwnBatchLimit = 96;
+
+static BOOL own_needed(NSString *path, BOOL always) {
+    struct stat st;
+    const char *fs = path.fileSystemRepresentation;
+    if (lstat(fs, &st) != 0 || S_ISLNK(st.st_mode)) return NO;
+    if (st.st_uid == getuid()) return NO;
+    if (!always && access(fs, S_ISDIR(st.st_mode) ? (W_OK | X_OK) : W_OK) == 0) {
+        return NO;
+    }
+    struct statfs volume;
+    if (statfs(fs, &volume) != 0 || (volume.f_flags & MNT_RDONLY)) return NO;
+    // Changing these breaks code-signature or FairPlay validation of the app.
+    for (NSString *part in path.pathComponents) {
+        if ([part isEqualToString:@"_CodeSignature"] ||
+            [part isEqualToString:@"SC_Info"]) return NO;
+    }
+    @synchronized (g_own_refused) {
+        if ([g_own_refused containsObject:path]) return NO;
+    }
+    return YES;
+}
+
+static void own_collect(NSMutableOrderedSet<NSString *> *out, NSString *path,
+                        int roles) {
+    if (!path.length || !path.isAbsolutePath) return;
+    path = path.stringByStandardizingPath;
+    NSString *home = NSHomeDirectory();
+    if (home.length && [path hasPrefix:home]) return;
+    const BOOL always = (roles & OwnAlways) != 0;
+    if (roles & OwnParent) {
+        NSString *parent = path.stringByDeletingLastPathComponent;
+        struct stat st;
+        while (parent.length > 1 &&
+               lstat(parent.fileSystemRepresentation, &st) != 0) {
+            parent = parent.stringByDeletingLastPathComponent;
+        }
+        if (own_needed(parent, NO)) [out addObject:parent];
+    }
+    if (roles & (OwnItem | OwnTree)) {
+        if (own_needed(path, always)) [out addObject:path];
+    }
+    if (roles & OwnTree) {
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) == 0 &&
+            S_ISDIR(st.st_mode)) {
+            NSDirectoryEnumerator *walker =
+                [NSFileManager.defaultManager enumeratorAtPath:path];
+            for (NSString *relative in walker) {
+                if (out.count >= kOwnBatchLimit) break;
+                NSString *child = [path stringByAppendingPathComponent:relative];
+                if (lstat(child.fileSystemRepresentation, &st) == 0 &&
+                    S_ISDIR(st.st_mode) && own_needed(child, NO)) {
+                    [out addObject:child];
+                }
+            }
+        }
+    }
+}
+
+static void own_prepare(NSOrderedSet<NSString *> *paths) {
+    if (!paths.count) return;
+    NSArray<NSString *> *list = paths.array;
+    if (list.count > kOwnBatchLimit) {
+        list = [list subarrayWithRange:NSMakeRange(0, kOwnBatchLimit)];
+    }
+    NSLog(@"[Tweak] taking ownership of %lu item(s): %@",
+          (unsigned long)list.count, list.firstObject);
+    int changed = terminus_take_ownership(list);
+    NSLog(@"[Tweak] ownership changed for %d item(s)", changed);
+    // Whatever is still not ours is not tried again in this launch.
+    @synchronized (g_own_refused) {
+        for (NSString *path in list) {
+            struct stat st;
+            if (lstat(path.fileSystemRepresentation, &st) == 0 &&
+                st.st_uid != getuid()) [g_own_refused addObject:path];
+        }
+    }
+}
+
+static NSString *own_path_argument(Method method, int index, void *raw) {
+    if (!raw) return nil;
+    char *type = method_copyArgumentType(method, 2 + (unsigned)index);
+    NSString *path = nil;
+    if (type && type[0] == '@') {
+        id object = (__bridge id)raw;
+        if ([object isKindOfClass:NSURL.class]) {
+            path = [(NSURL *)object isFileURL] ? [(NSURL *)object path] : nil;
+        } else if ([object isKindOfClass:NSString.class]) {
+            path = object;
+        }
+    } else if (type && (type[0] == '*' || (type[0] == 'r' && type[1] == '*'))) {
+        path = [NSFileManager.defaultManager
+            stringWithFileSystemRepresentation:raw length:strlen(raw)];
+    }
+    free(type);
+    return path;
+}
+
+// Every hooked method takes at most five register-sized, non-floating
+// arguments, so one forwarder fits all of them.
+static void *hook_own_forward(id self, SEL _cmd, void *a0, void *a1, void *a2,
+                              void *a3, void *a4) {
+    Method method = class_getInstanceMethod(object_getClass(self), _cmd);
+    IMP original = [[g_own_originals objectForKey:(__bridge id)(void *)method]
+        pointerValue];
+    const OwnSpec *spec = [[g_own_specs objectForKey:(__bridge id)(void *)method]
+        pointerValue];
+    void *arguments[5] = {a0, a1, a2, a3, a4};
+    if (spec && original) {
+        @autoreleasepool {
+            BOOL writes = YES;
+            if (spec->flagsIndex >= 0) {
+                int flags = (int)(intptr_t)arguments[spec->flagsIndex];
+                writes = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC |
+                                   O_APPEND)) != 0;
+            }
+            if (writes) {
+                NSMutableOrderedSet<NSString *> *needed =
+                    [NSMutableOrderedSet orderedSet];
+                for (int i = 0; i < 2; ++i) {
+                    if (spec->pathIndex[i] < 0) continue;
+                    own_collect(needed, own_path_argument(method,
+                        spec->pathIndex[i], arguments[spec->pathIndex[i]]),
+                        spec->roles[i]);
+                }
+                own_prepare(needed);
+            }
+        }
+    }
+    if (!original) return NULL;
+    return ((void *(*)(id, SEL, void *, void *, void *, void *, void *))
+        original)(self, _cmd, a0, a1, a2, a3, a4);
+}
+
+static void install_own_hook(Class cls, const OwnSpec *spec) {
+    Method method = class_getInstanceMethod(cls, sel_registerName(spec->selector));
+    if (!method || method_getNumberOfArguments(method) > 7) return;
+    if ([g_own_originals objectForKey:(__bridge id)(void *)method]) return;
+    [g_own_originals setObject:[NSValue valueWithPointer:
+        method_getImplementation(method)] forKey:(__bridge id)(void *)method];
+    [g_own_specs setObject:[NSValue valueWithPointer:spec]
+                    forKey:(__bridge id)(void *)method];
+    method_setImplementation(method, (IMP)hook_own_forward);
+}
+
+static void installOwnershipHooks(void) {
+    if (!terminus_os_supported()) return;
+    NSPointerFunctionsOptions keys = NSPointerFunctionsOpaqueMemory |
+        NSPointerFunctionsOpaquePersonality;
+    g_own_originals = [[NSMapTable alloc] initWithKeyOptions:keys
+        valueOptions:NSPointerFunctionsStrongMemory capacity:64];
+    g_own_specs = [[NSMapTable alloc] initWithKeyOptions:keys
+        valueOptions:NSPointerFunctionsStrongMemory capacity:64];
+    g_own_refused = [NSMutableSet set];
+    Class rfm = NSClassFromString(@"TGRootFileManager");
+    const size_t count = sizeof(kOwnSpecs) / sizeof(kOwnSpecs[0]);
+    for (size_t i = 0; i < count; ++i) {
+        const OwnSpec *spec = &kOwnSpecs[i];
+        if (strcmp(spec->selector, "writeToFilePrivileged:atomically:") == 0) {
+            // Categories of Filza's own; each class has its own method.
+            for (Class cls in @[NSString.class, NSDictionary.class,
+                                NSMutableDictionary.class]) {
+                install_own_hook(cls, spec);
+            }
+        } else if (rfm) {
+            // Only methods TGRootFileManager defines itself.
+            Method mine = class_getInstanceMethod(rfm,
+                sel_registerName(spec->selector));
+            Method inherited = class_getInstanceMethod(
+                class_getSuperclass(rfm), sel_registerName(spec->selector));
+            if (mine && mine != inherited) install_own_hook(rfm, spec);
+        }
+    }
+    NSLog(@"[Tweak] ownership hooks installed: %lu",
+          (unsigned long)g_own_originals.count);
+}
+
 #pragma mark - Hook Installation
 
 static void installHooks(void) {
@@ -726,13 +974,14 @@ static void installHooks(void) {
         if (m) { orig_didSelectItem = method_getImplementation(m); method_setImplementation(m, (IMP)hook_didSelectItem); }
     }
 
+    installOwnershipHooks();
     NSLog(@"[Tweak] All hooks installed");
 }
 
 #pragma mark - Exploit (silent, background)
 
 // Shown only when the sandbox escape fails; a successful run stays silent.
-static void presentEscapeFailure(NSString *message) {
+static void presentEscapeAlert(NSString *title, NSString *message, int tries) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *window = nil;
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -747,22 +996,42 @@ static void presentEscapeFailure(NSString *message) {
             // The first window is not up yet; try again shortly.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
                            dispatch_get_main_queue(), ^{
-                presentEscapeFailure(message);
+                presentEscapeAlert(title, message, tries);
             });
             return;
         }
         UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"Sandbox escape failed"
+            alertControllerWithTitle:title
                              message:message
                       preferredStyle:UIAlertControllerStyleAlert];
+        __block BOOL answered = NO;
         [alert addAction:[UIAlertAction actionWithTitle:@"Copy"
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                UIPasteboard.generalPasteboard.string = message;
+                answered = YES;
+                const char *tail = terminus_log_tail();
+                UIPasteboard.generalPasteboard.string = (tail && tail[0]) ?
+                    [NSString stringWithFormat:@"%@\n--- log ---\n%s",
+                        message, tail] : message;
             }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK"
-            style:UIAlertActionStyleCancel handler:nil]];
+            style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                answered = YES;
+            }]];
         [top presentViewController:alert animated:YES completion:nil];
+        // UIKit drops a presentation that starts while another controller
+        // is still appearing or going away (the UI-look chooser, Filza's own
+        // startup alerts). Without this the failure stayed invisible.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            if (!answered && tries < 5 && !alert.presentingViewController) {
+                presentEscapeAlert(title, message, tries + 1);
+            }
+        });
     });
+}
+
+static void presentEscapeFailure(NSString *message) {
+    presentEscapeAlert(@"Sandbox escape failed", message, 0);
 }
 
 // The first directory listing runs before access is granted and caches its
@@ -785,7 +1054,23 @@ static void reloadFileBrowsers(UIViewController *controller) {
 static BOOL runExploit(void) {
     if (terminus_os_supported()) {
         NSLog(@"[Tweak] iOS 27.0-27.2.1: running Terminus...");
+        // A run that never returns would otherwise leave empty folders and
+        // no message at all.
+        __block BOOL finished = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            if (finished) return;
+            const char *step = terminus_last_log_line();
+            presentEscapeAlert(@"Sandbox escape is still running",
+                [NSString stringWithFormat:
+                    @"It has not finished after 5 minutes.\nLast step: %s\n"
+                    @"Keep the app open. If nothing changes, reboot the "
+                    @"device, wait about two minutes after unlocking, then "
+                    @"open the app again.", (step && step[0]) ? step : "none"],
+                0);
+        });
         int tret = terminus_sandbox_escape();
+        dispatch_async(dispatch_get_main_queue(), ^{ finished = YES; });
         NSLog(@"[Tweak] terminus_sandbox_escape returned %d", tret);
         if (tret != 0) {
             const char *status = terminus_last_status();
@@ -824,6 +1109,68 @@ static BOOL runExploit(void) {
     return sret == 0;
 }
 
+#pragma mark - Ownership self-test (launch argument, development only)
+
+// --own-test=<dir>[,<dir>...] creates and removes a directory inside each
+// <dir> through Filza's own file manager and writes what happened to
+// Documents/own_test.txt. With --own-dry only the owners are reported.
+static void runOwnershipSelfTest(void) {
+    NSString *list = nil;
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        if ([argument hasPrefix:@"--own-test="]) {
+            list = [argument substringFromIndex:11];
+        }
+    }
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        // --own-restore=<path>:<uid>:<gid>
+        if (![argument hasPrefix:@"--own-restore="]) continue;
+        NSArray<NSString *> *parts = [[argument substringFromIndex:14]
+            componentsSeparatedByString:@":"];
+        if (parts.count != 3) continue;
+        int restored = terminus_set_owner(@[parts[0]],
+            (uid_t)parts[1].intValue, (gid_t)parts[2].intValue);
+        struct stat st = {0};
+        lstat(parts[0].fileSystemRepresentation, &st);
+        [[NSString stringWithFormat:@"restore %@ -> %d, now uid=%u gid=%u\n",
+            parts[0], restored, st.st_uid, st.st_gid]
+            writeToFile:[NSHomeDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"Documents/own_restore_%@.txt",
+                    parts[0].lastPathComponent]]
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    if (!list.length) return;
+    BOOL dry = [NSProcessInfo.processInfo.arguments containsObject:@"--own-dry"];
+    NSMutableString *report = [NSMutableString string];
+    id manager = ((id (*)(id, SEL))objc_msgSend)(
+        NSClassFromString(@"TGRootFileManager"), NSSelectorFromString(@"sharedManager"));
+    for (NSString *directory in [list componentsSeparatedByString:@","]) {
+        struct stat st = {0};
+        int rc = lstat(directory.fileSystemRepresentation, &st);
+        [report appendFormat:@"%@ lstat=%d uid=%u gid=%u mode=%o writable=%d\n",
+            directory, rc, st.st_uid, st.st_gid, st.st_mode & 07777,
+            access(directory.fileSystemRepresentation, W_OK) == 0];
+        if (dry || rc != 0) continue;
+        NSString *probe = [directory stringByAppendingPathComponent:@"terminus_own_test"];
+        NSError *error = nil;
+        BOOL made = [(NSFileManager *)manager createDirectoryAtPath:probe
+            withIntermediateDirectories:NO attributes:nil error:&error];
+        [report appendFormat:@"  create %@ -> %d %@\n", probe, made,
+            error.localizedDescription ?: @""];
+        error = nil;
+        BOOL removed = made && [(NSFileManager *)manager removeItemAtPath:probe
+                                                                    error:&error];
+        lstat(directory.fileSystemRepresentation, &st);
+        [report appendFormat:@"  remove -> %d %@; now uid=%u gid=%u mode=%o\n",
+            removed, error.localizedDescription ?: @"", st.st_uid, st.st_gid,
+            st.st_mode & 07777];
+    }
+    const char *tail = terminus_log_tail();
+    [report appendFormat:@"--- log ---\n%s\n", tail ?: ""];
+    [report writeToFile:[NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/own_test.txt"]
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 #pragma mark - Entry Point
 
 __attribute__((constructor)) void TweakInit(void) {
@@ -841,6 +1188,9 @@ __attribute__((constructor)) void TweakInit(void) {
     // again without touching the kernel.
     if (terminus_os_supported() && terminus_consume_cached_tokens()) {
         NSLog(@"[Tweak] Sandbox escaped with cached Terminus tokens");
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            runOwnershipSelfTest();
+        });
         return;
     }
 
@@ -850,6 +1200,7 @@ __attribute__((constructor)) void TweakInit(void) {
         object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (!runExploit()) return;
+            runOwnershipSelfTest();
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                     if (![scene isKindOfClass:UIWindowScene.class]) continue;

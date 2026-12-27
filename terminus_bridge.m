@@ -44,6 +44,35 @@ const char *terminus_last_status(void) {
     }
 }
 
+// The last lines the engine logged, for the alert's Copy button.
+static NSMutableArray<NSString *> *gLogTail;
+
+static void NoteLogLine(NSString *line) {
+    @synchronized ([NSFileManager class]) {
+        if (!gLogTail) gLogTail = [NSMutableArray array];
+        [gLogTail addObject:line ?: @""];
+        if (gLogTail.count > 80) {
+            [gLogTail removeObjectsInRange:NSMakeRange(0, gLogTail.count - 80)];
+        }
+    }
+}
+
+const char *terminus_log_tail(void) {
+    static NSString *joined;
+    @synchronized ([NSFileManager class]) {
+        joined = [gLogTail componentsJoinedByString:@"\n"] ?: @"";
+        return joined.UTF8String;
+    }
+}
+
+const char *terminus_last_log_line(void) {
+    static NSString *last;
+    @synchronized ([NSFileManager class]) {
+        last = gLogTail.lastObject ?: @"";
+        return last.UTF8String;
+    }
+}
+
 static void RecordStatus(NSString *status) {
     NSLog(@"[Terminus] %@", status);
     @synchronized ([NSFileManager class]) {
@@ -96,16 +125,68 @@ bool terminus_consume_cached_tokens(void) {
     return escaped;
 }
 
+// A run that takes the device down never reaches the cleanup below, so its
+// marker survives into the next boot. Two such runs in a row turn the exploit
+// off until the user deletes Documents/.terminus_attempts.
+static const NSInteger kMaximumPanics = 2;
+
 // A run killed after the kernel-write phase begins may leave host_statistics64
 // cache entries half restored. Only a reboot clears that state, so an
-// interrupted run on the same boot must not be retried. The boot identity in
-// the file resets the counter automatically after a reboot.
+// interrupted run on the same boot must not be retried.
 static const NSInteger kMaximumUnfinishedAttempts = 1;
 
+// Right after a boot the system is still starting daemons and paging; the
+// kernel-stack groom and the ANE loads are unreliable until that settles.
+static const double kBootCooldownSeconds = 90;
+static const double kRetryCooldownSeconds = 45;
+
+static double SecondsSinceBoot(void) {
+    struct timeval boot = {0};
+    size_t size = sizeof boot;
+    if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) != 0 ||
+        boot.tv_sec <= 0) return 1e9;
+    return [NSDate date].timeIntervalSince1970 - (double)boot.tv_sec;
+}
+
+static NSString *const kRebootHint =
+    @"\nThis failed more than once. Reboot the device, wait about two "
+    @"minutes after unlocking, then open the app again.";
+
+// Consecutive failed runs of this build; a success clears it.
+static NSInteger NoteFailure(BOOL failed) {
+    NSURL *url = StateURL(@".terminus_failures");
+    if (!failed) {
+        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        return 0;
+    }
+    NSInteger count = [[NSString stringWithContentsOfURL:url
+        encoding:NSUTF8StringEncoding error:nil] integerValue] + 1;
+    [[NSString stringWithFormat:@"%ld\n", (long)count] writeToURL:url
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return count;
+}
+
+static NSLock *KernelLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static int SandboxEscapeLocked(void);
+int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group);
+
 int terminus_sandbox_escape(void) {
+    [KernelLock() lock];
+    int result = SandboxEscapeLocked();
+    [KernelLock() unlock];
+    return result;
+}
+
+static int SandboxEscapeLocked(void) {
     @autoreleasepool {
-        // "<count> <build stamp> <boot>": a new build or a new boot starts
-        // from zero, so an update or reboot is never locked out.
+        // "<panics> <armed> <build stamp> <boot>": a new build starts from
+        // zero; a new boot advances panics only if the last run was armed.
         NSURL *attemptsURL = StateURL(@".terminus_attempts");
         NSString *stamp = @(__DATE__ "_" __TIME__);
         stamp = [stamp stringByReplacingOccurrencesOfString:@" " withString:@"_"];
@@ -115,20 +196,44 @@ int terminus_sandbox_escape(void) {
                               error:nil] stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet]
             componentsSeparatedByString:@" "];
+        NSString *bootTag = [(BootIdentity() ?: @"-")
+            stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+        NSInteger panics = 0;
         NSInteger attempts = 0;
-        if (saved.count == 3 && [saved[1] isEqual:stamp] &&
-            [saved[2] isEqual:boot]) {
-            attempts = saved[0].integerValue;
+        if (saved.count == 4 && [saved[2] isEqual:stamp]) {
+            panics = saved[0].integerValue;
+            BOOL armed = saved[1].integerValue != 0;
+            if ([saved[3] isEqual:bootTag]) {
+                attempts = armed ? kMaximumUnfinishedAttempts : 0;
+            } else if (armed) {
+                panics += 1;
+            }
+        } else if (saved.count == 3 && [saved[1] isEqual:stamp]) {
+            // Upstream 3.3-era file has no armed field; a surviving marker
+            // means the previous run was interrupted.
+            panics = saved[0].integerValue;
+            if ([saved[2] isEqual:bootTag]) {
+                attempts = kMaximumUnfinishedAttempts;
+            } else {
+                panics += 1;
+            }
         } else if (saved.count == 2 && saved[0].integerValue > 0) {
             // 3.2-era file has no boot identity. Do not assume the current
             // boot is clean: require one reboot, and rewrite the file with
             // this boot so the next launch after rebooting resets it.
             attempts = kMaximumUnfinishedAttempts;
         }
+        if (panics >= kMaximumPanics) {
+            RecordStatus([NSString stringWithFormat:
+                @"disabled: the device restarted during the exploit %ld times "
+                @"in a row. Delete Documents/.terminus_attempts to try again.",
+                (long)panics]);
+            return -10;
+        }
         if (attempts >= kMaximumUnfinishedAttempts) {
-            if (saved.count != 3 || ![saved[2] isEqual:boot]) {
-                [[NSString stringWithFormat:@"%ld %@ %@\n",
-                    (long)attempts, stamp, boot]
+            if (saved.count != 4 || ![saved[3] isEqual:bootTag]) {
+                [[NSString stringWithFormat:@"%ld %ld %@ %@\n",
+                    (long)panics, (long)attempts, stamp, bootTag]
                     writeToURL:attemptsURL atomically:YES
                      encoding:NSUTF8StringEncoding error:nil];
             }
@@ -138,21 +243,45 @@ int terminus_sandbox_escape(void) {
         }
         void (^arm)(BOOL) = ^(BOOL armed) {
             if (armed) {
-                [[NSString stringWithFormat:@"%ld %@ %@\n",
-                    (long)attempts + 1, stamp, boot]
-                    writeToURL:attemptsURL atomically:YES
-                     encoding:NSUTF8StringEncoding error:nil];
+                [[NSString stringWithFormat:@"%ld 1 %@ %@\n", (long)panics,
+                    stamp, bootTag] writeToURL:attemptsURL atomically:YES
+                             encoding:NSUTF8StringEncoding error:nil];
             } else {
-                [NSFileManager.defaultManager removeItemAtURL:attemptsURL
-                                                        error:nil];
+                [[NSString stringWithFormat:@"%ld 0 %@ %@\n", (long)panics,
+                    stamp, bootTag] writeToURL:attemptsURL atomically:YES
+                             encoding:NSUTF8StringEncoding error:nil];
             }
         };
+        // A run that was cut short (app closed or killed) leaves gigabytes
+        // of just-freed memory behind, and the kernel-stack groom of the next
+        // run then often finds no memory pressure to work with. On the
+        // iPad M5, relaunches within 20 s of a killed run mostly found no
+        // kernel stack at all; runs spaced a minute apart mostly passed.
+        NSDate *lastStart = [[NSFileManager.defaultManager
+            attributesOfItemAtPath:attemptsURL.path error:nil]
+            fileModificationDate];
+        double sinceLast = lastStart ? -lastStart.timeIntervalSinceNow : 1e9;
+        if (sinceLast >= 0 && sinceLast < kRetryCooldownSeconds) {
+            NSLog(@"[Terminus] previous run started %.0f s ago and did not "
+                  @"finish; waiting %.0f s", sinceLast,
+                  kRetryCooldownSeconds - sinceLast);
+            usleep((useconds_t)((kRetryCooldownSeconds - sinceLast) * 1e6));
+        }
+        double sinceBoot = SecondsSinceBoot();
+        if (sinceBoot < kBootCooldownSeconds) {
+            NSLog(@"[Terminus] %.0f s since boot; waiting %.0f s for the "
+                  @"system to settle", sinceBoot,
+                  kBootCooldownSeconds - sinceBoot);
+            usleep((useconds_t)((kBootCooldownSeconds - sinceBoot) * 1e6));
+        }
+        arm(NO);
 
         // krw_init only reads the kernel (kernelcache/KASLR disclosure). The
         // first kernel write happens in krw_sandbox_issue_tokens, so do not
         // count a force-quit during the slow KASLR phase as an unfinished run.
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
+            NoteLogLine(line);
         };
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
@@ -165,8 +294,14 @@ int terminus_sandbox_escape(void) {
             NSString *hint = (last >= 'a' && last <= 'z') ?
                 @"\nThis is a beta build. Only the 27.0-27.2.1 releases are "
                 @"supported." : @"";
+            // A reboot does not help a build without support or a download
+            // that fails.
+            NSString *reason = krw_last_error() ?: @"";
+            BOOL retryable = !hint.length && ![reason hasPrefix:@"KPF:"] &&
+                ![reason containsString:@"kernelcache"];
+            if (NoteFailure(retryable) >= 2) hint = kRebootHint;
             RecordStatus([NSString stringWithFormat:
-                @"krw_init failed (%d): %@%@", status, krw_last_error(), hint]);
+                @"krw_init failed (%d): %@%@", status, reason, hint]);
             // A clean refusal (unsupported geometry, no network for the
             // kernelcache, ...) is not a crash.
             [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];
@@ -181,8 +316,9 @@ int terminus_sandbox_escape(void) {
         NSLog(@"[Terminus] krw_deinit=%d", closed);
         [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];
         if (!tokens.count) {
-            RecordStatus([NSString stringWithFormat:@"no sandbox tokens: %@",
-                failure ?: @"unknown"]);
+            RecordStatus([NSString stringWithFormat:@"no sandbox tokens: %@%@",
+                failure ?: @"unknown",
+                NoteFailure(YES) >= 2 ? kRebootHint : @""]);
             return -2;
         }
 
@@ -191,8 +327,73 @@ int terminus_sandbox_escape(void) {
                 writeToURL:StateURL(@".terminus_tokens") atomically:YES];
         }
         BOOL escaped = ConsumeTokens(tokens);
+        NoteFailure(!escaped);
         RecordStatus(escaped ? @"OK: sandbox tokens consumed" :
             @"tokens issued but the sandbox is still closed");
         return escaped ? 0 : -3;
     }
+}
+
+// Ownership changes write to kernel heap objects. If the device goes down
+// during one, the marker survives into the next boot and the feature stays
+// off until Documents/.terminus_own_attempt is deleted.
+int terminus_take_ownership(NSArray<NSString *> *paths) {
+    return terminus_set_owner(paths, getuid(), (gid_t)-1);
+}
+
+int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group) {
+    if (!paths.count || !terminus_os_supported()) return 0;
+    [KernelLock() lock];
+    int result = -1;
+    @autoreleasepool {
+        NSURL *markerURL = StateURL(@".terminus_own_attempt");
+        NSString *bootTag = BootIdentity() ?: @"-";
+        NSString *saved = [[NSString stringWithContentsOfURL:markerURL
+            encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (saved.length && ![saved isEqualToString:bootTag]) {
+            NSLog(@"[Terminus] ownership changes are off: the device "
+                  @"restarted during one");
+            [KernelLock() unlock];
+            return -1;
+        }
+        [bootTag writeToURL:markerURL atomically:YES
+                   encoding:NSUTF8StringEncoding error:nil];
+        krw_log_block_t logger = ^(NSString *line) {
+            NSLog(@"[Terminus] %@", line);
+            NoteLogLine(line);
+        };
+        int status = krw_init(logger);
+        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        if (status == KRWStatusOK) {
+            NSString *failure = nil;
+            NSArray<NSString *> *changed = krw_apfs_take_ownership(
+                paths, owner, group, logger, &failure);
+            int closed = krw_deinit();
+            NSLog(@"[Terminus] ownership: %lu changed, krw_deinit=%d%@",
+                  (unsigned long)changed.count, closed,
+                  failure ? [@", " stringByAppendingString:failure] : @"");
+            if (changed.count && owner == getuid()) {
+                // Record of what was changed, so it can be put back by hand.
+                NSURL *journalURL = StateURL(@"terminus_owned.txt");
+                NSMutableString *journal = [([NSString
+                    stringWithContentsOfURL:journalURL
+                    encoding:NSUTF8StringEncoding error:nil] ?: @"")
+                    mutableCopy];
+                for (NSString *path in changed) {
+                    [journal appendFormat:@"%@ %@\n", NSDate.date, path];
+                }
+                [journal writeToURL:journalURL atomically:YES
+                           encoding:NSUTF8StringEncoding error:nil];
+            }
+            result = (int)changed.count;
+        } else {
+            NSLog(@"[Terminus] ownership: krw_init failed (%d): %@", status,
+                  krw_last_error());
+        }
+        [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
+    }
+    [KernelLock() unlock];
+    return result;
 }
