@@ -11,6 +11,14 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <utime.h>
+#include <stdarg.h>
+#include <sys/param.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 
 #pragma mark - Root Helper Hooks
 
@@ -628,12 +636,19 @@ static void ensure_app_chowned_async(NSString *path) {
     });
 }
 
+static BOOL own_unblock_listing(NSString *path);
 static IMP orig_contentsOfDirectory = NULL;
 static id hook_contentsOfDirectory(id self, SEL _cmd, id path, NSError **error) {
     if ([path isKindOfClass:[NSString class]]) {
         ensure_app_chowned_async((NSString *)path);
     }
-    return ((id(*)(id,SEL,id,NSError**))orig_contentsOfDirectory)(self, _cmd, path, error);
+    id listing = ((id(*)(id,SEL,id,NSError**))orig_contentsOfDirectory)(self, _cmd, path, error);
+    if (!listing && [path isKindOfClass:[NSString class]] &&
+        own_unblock_listing((NSString *)path)) {
+        if (error) *error = nil;
+        listing = ((id(*)(id,SEL,id,NSError**))orig_contentsOfDirectory)(self, _cmd, path, error);
+    }
+    return listing;
 }
 
 #pragma mark - Ownership on demand (iOS 27.0 - 27.2.1)
@@ -857,7 +872,7 @@ static void installOwnershipHooks(void) {
         valueOptions:NSPointerFunctionsStrongMemory capacity:64];
     g_own_specs = [[NSMapTable alloc] initWithKeyOptions:keys
         valueOptions:NSPointerFunctionsStrongMemory capacity:64];
-    g_own_refused = [NSMutableSet set];
+    g_own_refused = [NSMutableSet new];   // this file is not ARC
     Class rfm = NSClassFromString(@"TGRootFileManager");
     const size_t count = sizeof(kOwnSpecs) / sizeof(kOwnSpecs[0]);
     for (size_t i = 0; i < count; ++i) {
@@ -879,6 +894,531 @@ static void installOwnershipHooks(void) {
     }
     NSLog(@"[Tweak] ownership hooks installed: %lu",
           (unsigned long)g_own_originals.count);
+}
+
+#pragma mark - Unblock on denial (iOS 27.0 - 27.2.1)
+
+static void presentEscapeAlert(NSString *title, NSString *message, int tries);
+
+// Filza does most of its file work with plain libc calls. Those are rebound
+// in Filza's own images: when one fails with EACCES/EPERM, the item that
+// blocks it (a directory on the way that cannot be searched, the parent that
+// cannot be written, or the item itself) is handed to the current user and
+// the call is repeated once. Calls that succeed cost nothing extra.
+
+enum {
+    NeedRead = 1 << 0,    // read the item (and search it, for a directory)
+    NeedWrite = 1 << 1,   // write the item
+    NeedCreate = 1 << 2,  // write the parent if the item does not exist
+    NeedEntry = 1 << 3,   // write the parent (add, remove or rename an entry)
+    NeedOwn = 1 << 4,     // be the owner (chmod, chown, times, flags)
+};
+
+static BOOL g_own_active;             // set once the sandbox is open
+static BOOL g_own_alerted;
+static __thread int t_own_busy;
+static unsigned g_own_rebound;
+
+static int (*o_open)(const char *, int, ...);
+static int (*o_openat)(int, const char *, int, ...);
+static FILE *(*o_fopen)(const char *, const char *);
+static DIR *(*o_opendir)(const char *);
+static int (*o_unlink)(const char *);
+static int (*o_unlinkat)(int, const char *, int);
+static int (*o_rmdir)(const char *);
+static int (*o_remove)(const char *);
+static int (*o_rename)(const char *, const char *);
+static int (*o_renamex_np)(const char *, const char *, unsigned int);
+static int (*o_mkdir)(const char *, mode_t);
+static int (*o_mkdirat)(int, const char *, mode_t);
+static int (*o_mkfifo)(const char *, mode_t);
+static int (*o_link)(const char *, const char *);
+static int (*o_linkat)(int, const char *, int, const char *, int);
+static int (*o_symlink)(const char *, const char *);
+static int (*o_symlinkat)(const char *, int, const char *);
+static int (*o_chmod)(const char *, mode_t);
+static int (*o_fchmodat)(int, const char *, mode_t, int);
+static int (*o_chown)(const char *, uid_t, gid_t);
+static int (*o_lchown)(const char *, uid_t, gid_t);
+static int (*o_lchflags)(const char *, __uint32_t);
+static int (*o_utime)(const char *, const struct utimbuf *);
+static int (*o_setxattr)(const char *, const char *, const void *, size_t,
+                         u_int32_t, int);
+static int (*o_stat)(const char *, struct stat *);
+static int (*o_lstat)(const char *, struct stat *);
+static int (*o_fstatat)(int, const char *, struct stat *, int);
+static int (*o_access)(const char *, int);
+static ssize_t (*o_readlink)(const char *, char *, size_t);
+static int (*o_statfs)(const char *, struct statfs *);
+
+static BOOL own_candidate_allowed(NSString *path, const struct stat *st,
+                                  BOOL forWrite) {
+    static NSSet<NSString *> *never;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        never = [[NSSet alloc] initWithObjects:@"/", @"/private",
+            @"/private/var", nil];   // this file is not ARC
+    });
+    if ([never containsObject:path]) return NO;
+    // Browsing only takes what root owns: root still reaches its files
+    // whoever owns them, while a daemon running as another user would lose
+    // access to its own data. Modifying something is the user's decision.
+    if (!forWrite && st->st_uid != 0) return NO;
+    struct statfs volume;
+    if (statfs(path.fileSystemRepresentation, &volume) != 0 ||
+        (volume.f_flags & MNT_RDONLY)) return NO;
+    for (NSString *part in path.pathComponents) {
+        if ([part isEqualToString:@"_CodeSignature"] ||
+            [part isEqualToString:@"SC_Info"]) return NO;
+    }
+    @synchronized (g_own_refused) {
+        if ([g_own_refused containsObject:path]) return NO;
+    }
+    return YES;
+}
+
+// What has to become ours next for the operation on `path` to go through;
+// nil when nothing is in the way or it is something we may not touch. An
+// item that is already ours but lacks owner permission bits gets them here.
+static NSString *own_first_blocker(NSString *path, int need) {
+    const uid_t me = getuid();
+    const BOOL forWrite = (need & ~NeedRead) != 0;
+    for (int pass = 0; pass < 64; ++pass) {
+        NSString *blocker = nil;
+        int wanted = 0;
+        struct stat st;
+        NSArray<NSString *> *parts = path.pathComponents;
+        NSString *current = @"/";
+        BOOL missing = NO;
+        for (NSUInteger i = 1; i + 1 < parts.count && !blocker; ++i) {
+            current = [current stringByAppendingPathComponent:parts[i]];
+            if (stat(current.fileSystemRepresentation, &st) != 0) {
+                missing = YES;
+                break;
+            }
+            if (S_ISDIR(st.st_mode) &&
+                access(current.fileSystemRepresentation, X_OK) != 0) {
+                blocker = current;
+                wanted = S_IXUSR;
+            }
+        }
+        if (missing) return nil;
+        if (!blocker) {
+            const char *fs = path.fileSystemRepresentation;
+            const BOOL exists = lstat(fs, &st) == 0;
+            if (!exists && errno != ENOENT) return nil;
+            struct stat item = st;
+            NSString *parent = path.stringByDeletingLastPathComponent;
+            if (((need & NeedEntry) || ((need & NeedCreate) && !exists)) &&
+                access(parent.fileSystemRepresentation, W_OK | X_OK) != 0) {
+                blocker = parent;
+                wanted = S_IWUSR | S_IXUSR;
+            } else if (exists && (need & NeedEntry) &&
+                       stat(parent.fileSystemRepresentation, &st) == 0 &&
+                       (st.st_mode & S_ISVTX) && st.st_uid != me &&
+                       item.st_uid != me && !S_ISLNK(item.st_mode)) {
+                blocker = path;     // sticky directory: only the owner removes
+            } else if (exists && !S_ISLNK(item.st_mode)) {
+                int mode = 0;
+                if (need & NeedRead) {
+                    mode |= R_OK | (S_ISDIR(item.st_mode) ? X_OK : 0);
+                }
+                if (need & NeedWrite) mode |= W_OK;
+                if ((need & NeedOwn) && item.st_uid != me) {
+                    blocker = path;
+                } else if (mode && access(fs, mode) != 0) {
+                    blocker = path;
+                    wanted = ((mode & R_OK) ? S_IRUSR : 0) |
+                        ((mode & W_OK) ? S_IWUSR : 0) |
+                        ((mode & X_OK) ? S_IXUSR : 0);
+                }
+            }
+        }
+        if (!blocker) return nil;
+        if (lstat(blocker.fileSystemRepresentation, &st) != 0 ||
+            S_ISLNK(st.st_mode)) return nil;
+        if (st.st_uid != me) {
+            return own_candidate_allowed(blocker, &st, forWrite) ? blocker : nil;
+        }
+        // Ours already: the owner bits are what is missing.
+        if (!wanted || (st.st_mode & wanted) == (mode_t)wanted ||
+            (o_chmod ?: chmod)(blocker.fileSystemRepresentation,
+                               (st.st_mode & 07777) | wanted) != 0) {
+            return nil;
+        }
+    }
+    return nil;
+}
+
+static NSString *own_absolute(int dirfd, const char *cpath) {
+    if (!cpath || !cpath[0]) return nil;
+    NSString *path = [NSFileManager.defaultManager
+        stringWithFileSystemRepresentation:cpath length:strlen(cpath)];
+    if (cpath[0] != '/') {
+        char base[MAXPATHLEN];
+        if (dirfd == AT_FDCWD) {
+            if (!getcwd(base, sizeof base)) return nil;
+        } else if (fcntl(dirfd, F_GETPATH, base) != 0) {
+            return nil;
+        }
+        path = [@(base) stringByAppendingPathComponent:path];
+    }
+    path = path.stringByStandardizingPath;
+    for (NSString *alias in @[@"/var", @"/tmp", @"/etc"]) {
+        if ([path isEqualToString:alias] ||
+            [path hasPrefix:[alias stringByAppendingString:@"/"]]) {
+            path = [@"/private" stringByAppendingString:path];
+            break;
+        }
+    }
+    NSString *home = NSHomeDirectory().stringByStandardizingPath;
+    if ([home hasPrefix:@"/var/"]) home = [@"/private" stringByAppendingString:home];
+    if (home.length && [path hasPrefix:home]) return nil;
+    return path;
+}
+
+static void own_report_failure(void) {
+    NSString *reason = @(terminus_ownership_error());
+    if (g_own_alerted) return;
+    g_own_alerted = YES;
+    NSString *message = [NSString stringWithFormat:
+        @"The item could not be handed to the current user, so the operation "
+        @"was denied.\n%@\nNot tried again until the app is reopened.", reason];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        presentEscapeAlert(@"Permission change failed", message, 0);
+    });
+}
+
+// YES when something changed and the denied call is worth repeating. errno is
+// left as the caller saw it otherwise.
+static BOOL own_unblock_path(NSString *path, int need) {
+    if (!path || !g_own_active || t_own_busy) return NO;
+    const int saved = errno;
+    t_own_busy = 1;
+    BOOL progress = NO;
+    @autoreleasepool {
+        __block NSString *last = nil;
+        __block int steps = 0;
+        __block BOOL fixed = NO;
+        NSString *(^next)(void) = ^NSString *{
+            if (last) {
+                struct stat st;
+                if (lstat(last.fileSystemRepresentation, &st) != 0 ||
+                    st.st_uid != getuid()) {
+                    @synchronized (g_own_refused) {
+                        [g_own_refused addObject:last];
+                    }
+                } else {
+                    fixed = YES;
+                }
+            }
+            [last release];
+            last = nil;
+            if (++steps > 12) return nil;
+            last = [own_first_blocker(path, need) retain];
+            if (last) {
+                NSLog(@"[Tweak] denied on %@ (need %#x): taking %@", path,
+                      need, last);
+            }
+            return last;
+        };
+        // No kernel session is opened when the first answer is nil.
+        int result = terminus_take_ownership_stepwise(next);
+        if (last) {
+            steps = 12;     // settle the last one only
+            (void)next();
+        }
+        const BOOL nothingToDo = result == 0 && steps == 1;
+        if (result < 0) {
+            g_own_active = NO;
+            own_report_failure();
+        }
+        // With nothing (left) in the way the call is worth one more try: a
+        // chmod of an item that is already ours may have cleared it.
+        progress = fixed || nothingToDo;
+    }
+    t_own_busy = 0;
+    if (!progress) errno = saved;
+    return progress;
+}
+
+static BOOL own_unblock_listing(NSString *path) {
+    if (!g_own_active || !path.isAbsolutePath) return NO;
+    DIR *dir = (o_opendir ?: opendir)(path.fileSystemRepresentation);
+    if (dir) {
+        closedir(dir);
+        return NO;
+    }
+    if (errno != EACCES && errno != EPERM) return NO;
+    return own_unblock_path(own_absolute(AT_FDCWD,
+        path.fileSystemRepresentation), NeedRead);
+}
+
+static BOOL own_denied(void) {
+    return (errno == EACCES || errno == EPERM) && g_own_active && !t_own_busy;
+}
+
+static BOOL own_unblock(const char *path, int need) {
+    return own_unblock_path(own_absolute(AT_FDCWD, path), need);
+}
+
+static BOOL own_unblock_at(int dirfd, const char *path, int need) {
+    return own_unblock_path(own_absolute(dirfd, path), need);
+}
+
+static int own_open_need(int flags) {
+    int need = (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) ?
+        NeedWrite : NeedRead;
+    if ((flags & O_ACCMODE) == O_RDWR) need |= NeedRead;
+    if (flags & O_CREAT) need |= NeedCreate;
+    return need;
+}
+
+static int w_open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    int fd = o_open(path, flags, mode);
+    if (fd < 0 && own_denied() && own_unblock(path, own_open_need(flags))) {
+        fd = o_open(path, flags, mode);
+    }
+    return fd;
+}
+
+static int w_openat(int dirfd, const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    int fd = o_openat(dirfd, path, flags, mode);
+    if (fd < 0 && own_denied() &&
+        own_unblock_at(dirfd, path, own_open_need(flags))) {
+        fd = o_openat(dirfd, path, flags, mode);
+    }
+    return fd;
+}
+
+static FILE *w_fopen(const char *path, const char *mode) {
+    FILE *file = o_fopen(path, mode);
+    if (!file && own_denied()) {
+        const BOOL reading = mode && mode[0] == 'r' && !strchr(mode, '+');
+        if (own_unblock(path, reading ? NeedRead :
+                        (NeedWrite | NeedCreate))) file = o_fopen(path, mode);
+    }
+    return file;
+}
+
+static DIR *w_opendir(const char *path) {
+    DIR *dir = o_opendir(path);
+    if (!dir && own_denied() && own_unblock(path, NeedRead)) {
+        dir = o_opendir(path);
+    }
+    return dir;
+}
+
+#define OWN_RETRY(call, unblock) \
+    do { \
+        __typeof__(call) result = (call); \
+        if (result != 0 && own_denied() && (unblock)) result = (call); \
+        return result; \
+    } while (0)
+
+static int own_entry_need(const char *path) {
+    // Moving a directory to another parent rewrites its "..".
+    struct stat st;
+    return NeedEntry | ((o_lstat ?: lstat)(path, &st) == 0 &&
+                        S_ISDIR(st.st_mode) ? NeedWrite : 0);
+}
+
+static int w_unlink(const char *p) { OWN_RETRY(o_unlink(p), own_unblock(p, NeedEntry)); }
+static int w_unlinkat(int d, const char *p, int f) { OWN_RETRY(o_unlinkat(d, p, f), own_unblock_at(d, p, NeedEntry)); }
+static int w_rmdir(const char *p) { OWN_RETRY(o_rmdir(p), own_unblock(p, NeedEntry)); }
+static int w_remove(const char *p) { OWN_RETRY(o_remove(p), own_unblock(p, NeedEntry)); }
+static int w_mkdir(const char *p, mode_t m) { OWN_RETRY(o_mkdir(p, m), own_unblock(p, NeedEntry)); }
+static int w_mkdirat(int d, const char *p, mode_t m) { OWN_RETRY(o_mkdirat(d, p, m), own_unblock_at(d, p, NeedEntry)); }
+static int w_mkfifo(const char *p, mode_t m) { OWN_RETRY(o_mkfifo(p, m), own_unblock(p, NeedEntry)); }
+static int w_link(const char *a, const char *b) { OWN_RETRY(o_link(a, b), own_unblock(b, NeedEntry)); }
+static int w_linkat(int d1, const char *a, int d2, const char *b, int f) { OWN_RETRY(o_linkat(d1, a, d2, b, f), own_unblock_at(d2, b, NeedEntry)); }
+static int w_symlink(const char *t, const char *p) { OWN_RETRY(o_symlink(t, p), own_unblock(p, NeedEntry)); }
+static int w_symlinkat(const char *t, int d, const char *p) { OWN_RETRY(o_symlinkat(t, d, p), own_unblock_at(d, p, NeedEntry)); }
+static int w_chmod(const char *p, mode_t m) { OWN_RETRY(o_chmod(p, m), own_unblock(p, NeedOwn)); }
+static int w_fchmodat(int d, const char *p, mode_t m, int f) { OWN_RETRY(o_fchmodat(d, p, m, f), own_unblock_at(d, p, NeedOwn)); }
+static int w_lchflags(const char *p, __uint32_t f) { OWN_RETRY(o_lchflags(p, f), own_unblock(p, NeedOwn)); }
+static int w_utime(const char *p, const struct utimbuf *t) { OWN_RETRY(o_utime(p, t), own_unblock(p, NeedOwn)); }
+static int w_setxattr(const char *p, const char *n, const void *v, size_t s, u_int32_t pos, int o) { OWN_RETRY(o_setxattr(p, n, v, s, pos, o), own_unblock(p, NeedWrite)); }
+static int w_stat(const char *p, struct stat *st) { OWN_RETRY(o_stat(p, st), own_unblock(p, 0)); }
+static int w_lstat(const char *p, struct stat *st) { OWN_RETRY(o_lstat(p, st), own_unblock(p, 0)); }
+static int w_fstatat(int d, const char *p, struct stat *st, int f) { OWN_RETRY(o_fstatat(d, p, st, f), own_unblock_at(d, p, 0)); }
+static int w_statfs(const char *p, struct statfs *st) { OWN_RETRY(o_statfs(p, st), own_unblock(p, 0)); }
+// A write check is often only a badge in a listing, so access() opens the
+// way for looking, never for writing.
+static int w_access(const char *p, int m) { OWN_RETRY(o_access(p, m), own_unblock(p, (m & R_OK) ? NeedRead : 0)); }
+
+// Giving a file to another user is refused for anyone but root even when it
+// is ours; the request is then served through the kernel like the rest.
+static int own_chown(const char *path, uid_t owner, gid_t group, BOOL follow) {
+    int result = follow ? o_chown(path, owner, group) :
+        o_lchown(path, owner, group);
+    if (result == 0 || !own_denied()) return result;
+    const int saved = errno;
+    NSString *absolute = own_absolute(AT_FDCWD, path);
+    struct stat st;
+    if (!absolute || lstat(absolute.fileSystemRepresentation, &st) != 0 ||
+        S_ISLNK(st.st_mode) || !own_candidate_allowed(absolute, &st, YES)) {
+        errno = saved;
+        return result;
+    }
+    t_own_busy = 1;
+    int changed = terminus_set_owner(@[absolute],
+        owner == (uid_t)-1 ? st.st_uid : owner, group);
+    t_own_busy = 0;
+    if (changed > 0) return 0;
+    if (changed < 0) {
+        g_own_active = NO;
+        own_report_failure();
+    }
+    errno = saved;
+    return result;
+}
+static int w_chown(const char *p, uid_t u, gid_t g) { return own_chown(p, u, g, YES); }
+static int w_lchown(const char *p, uid_t u, gid_t g) { return own_chown(p, u, g, NO); }
+
+static ssize_t w_readlink(const char *p, char *b, size_t s) {
+    ssize_t result = o_readlink(p, b, s);
+    if (result < 0 && own_denied() && own_unblock(p, 0)) {
+        result = o_readlink(p, b, s);
+    }
+    return result;
+}
+
+static int w_rename(const char *a, const char *b) {
+    int result = o_rename(a, b);
+    if (result != 0 && own_denied()) {
+        const int need = own_entry_need(a);
+        BOOL first = own_unblock(a, need);
+        if (own_unblock(b, NeedEntry) || first) result = o_rename(a, b);
+    }
+    return result;
+}
+
+static int w_renamex_np(const char *a, const char *b, unsigned int flags) {
+    int result = o_renamex_np(a, b, flags);
+    if (result != 0 && own_denied()) {
+        const int need = own_entry_need(a);
+        BOOL first = own_unblock(a, need);
+        if (own_unblock(b, NeedEntry) || first) {
+            result = o_renamex_np(a, b, flags);
+        }
+    }
+    return result;
+}
+
+typedef struct {
+    const char *name;
+    void *replacement;
+    void **original;
+} OwnRebind;
+
+#define OWN_BIND(symbol) {#symbol, (void *)w_##symbol, (void **)&o_##symbol}
+static const OwnRebind kOwnRebinds[] = {
+    OWN_BIND(open), OWN_BIND(openat), OWN_BIND(fopen), OWN_BIND(opendir),
+    OWN_BIND(unlink), OWN_BIND(unlinkat), OWN_BIND(rmdir), OWN_BIND(remove),
+    OWN_BIND(rename), OWN_BIND(renamex_np), OWN_BIND(mkdir), OWN_BIND(mkdirat),
+    OWN_BIND(mkfifo), OWN_BIND(link), OWN_BIND(linkat), OWN_BIND(symlink),
+    OWN_BIND(symlinkat), OWN_BIND(chmod), OWN_BIND(fchmodat), OWN_BIND(chown),
+    OWN_BIND(lchown), OWN_BIND(lchflags), OWN_BIND(utime), OWN_BIND(setxattr),
+    OWN_BIND(stat), OWN_BIND(lstat), OWN_BIND(fstatat), OWN_BIND(statfs),
+    OWN_BIND(access), OWN_BIND(readlink),
+};
+
+// Points the image's import slots for the functions above at the wrappers.
+static void own_rebind_image(const struct mach_header_64 *header,
+                             intptr_t slide) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    const struct load_command *command = (const void *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; ++i,
+         command = (const void *)((const char *)command + command->cmdsize)) {
+        if (command->cmd == LC_SYMTAB) symtab = (const void *)command;
+        if (command->cmd == LC_DYSYMTAB) dysymtab = (const void *)command;
+        if (command->cmd == LC_SEGMENT_64 &&
+            strcmp(((const struct segment_command_64 *)command)->segname,
+                   SEG_LINKEDIT) == 0) linkedit = (const void *)command;
+    }
+    if (!symtab || !dysymtab || !linkedit || !dysymtab->nindirectsyms) return;
+    const uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *symbols = (const void *)(base + symtab->symoff);
+    const char *strings = (const char *)(base + symtab->stroff);
+    const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+    const size_t bindCount = sizeof(kOwnRebinds) / sizeof(kOwnRebinds[0]);
+    command = (const void *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; ++i,
+         command = (const void *)((const char *)command + command->cmdsize)) {
+        if (command->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *segment = (const void *)command;
+        const struct section_64 *section = (const void *)(segment + 1);
+        for (uint32_t j = 0; j < segment->nsects; ++j, ++section) {
+            const uint32_t type = section->flags & SECTION_TYPE;
+            if (type != S_LAZY_SYMBOL_POINTERS &&
+                type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+            void **slots = (void **)((uintptr_t)slide + section->addr);
+            const uint32_t count = (uint32_t)(section->size / sizeof(void *));
+            if (section->reserved1 + count > dysymtab->nindirectsyms) continue;
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t index = indirect[section->reserved1 + k];
+                if (index & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+                if (index >= symtab->nsyms) continue;
+                const uint32_t offset = symbols[index].n_un.n_strx;
+                if (offset >= symtab->strsize) continue;
+                const char *name = strings + offset;
+                if (name[0] != '_') continue;
+                for (size_t b = 0; b < bindCount; ++b) {
+                    if (strcmp(name + 1, kOwnRebinds[b].name) != 0) continue;
+                    if (!*kOwnRebinds[b].original) break;
+                    vm_address_t page = (vm_address_t)&slots[k] & ~(vm_address_t)(vm_page_size - 1);
+                    if (vm_protect(mach_task_self(), page, vm_page_size, false,
+                            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) break;
+                    slots[k] = kOwnRebinds[b].replacement;
+                    if (strcmp(segment->segname, "__DATA") != 0) {
+                        vm_protect(mach_task_self(), page, vm_page_size, false,
+                                   VM_PROT_READ);
+                    }
+                    ++g_own_rebound;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void installDenialHooks(void) {
+    if (!terminus_os_supported()) return;
+    const size_t bindCount = sizeof(kOwnRebinds) / sizeof(kOwnRebinds[0]);
+    for (size_t b = 0; b < bindCount; ++b) {
+        *kOwnRebinds[b].original = dlsym(RTLD_DEFAULT, kOwnRebinds[b].name);
+    }
+    NSString *bundle = NSBundle.mainBundle.bundlePath;
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        NSString *image = @(name);
+        // Filza itself and the archive library it ships; not this tweak,
+        // whose own file calls must stay as they are.
+        if (i != 0 && !([image hasPrefix:bundle] &&
+                        [image containsString:@"lib7z.framework"])) continue;
+        own_rebind_image((const struct mach_header_64 *)_dyld_get_image_header(i),
+                         _dyld_get_image_vmaddr_slide(i));
+    }
+    NSLog(@"[Tweak] denial hooks: %u import slot(s) rebound", g_own_rebound);
 }
 
 #pragma mark - Hook Installation
@@ -975,6 +1515,7 @@ static void installHooks(void) {
     }
 
     installOwnershipHooks();
+    installDenialHooks();
     NSLog(@"[Tweak] All hooks installed");
 }
 
@@ -1138,12 +1679,11 @@ static void runOwnershipSelfTest(void) {
                     parts[0].lastPathComponent]]
              atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
-    if (!list.length) return;
     BOOL dry = [NSProcessInfo.processInfo.arguments containsObject:@"--own-dry"];
     NSMutableString *report = [NSMutableString string];
     id manager = ((id (*)(id, SEL))objc_msgSend)(
         NSClassFromString(@"TGRootFileManager"), NSSelectorFromString(@"sharedManager"));
-    for (NSString *directory in [list componentsSeparatedByString:@","]) {
+    for (NSString *directory in list.length ? [list componentsSeparatedByString:@","] : @[]) {
         struct stat st = {0};
         int rc = lstat(directory.fileSystemRepresentation, &st);
         [report appendFormat:@"%@ lstat=%d uid=%u gid=%u mode=%o writable=%d\n",
@@ -1163,6 +1703,40 @@ static void runOwnershipSelfTest(void) {
         [report appendFormat:@"  remove -> %d %@; now uid=%u gid=%u mode=%o\n",
             removed, error.localizedDescription ?: @"", st.st_uid, st.st_gid,
             st.st_mode & 07777];
+    }
+    // --own-posix=<path>[,<path>...]: the libc wrappers Filza's imports are
+    // rebound to. A directory gets a file created, rewritten and removed
+    // inside it; a file is opened for writing.
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        if (![argument hasPrefix:@"--own-posix="]) continue;
+        [report appendFormat:@"rebound=%u active=%d\n", g_own_rebound, g_own_active];
+        for (NSString *target in [[argument substringFromIndex:12]
+                 componentsSeparatedByString:@","]) {
+            struct stat st = {0};
+            int rc = w_lstat(target.fileSystemRepresentation, &st);
+            [report appendFormat:@"%@ lstat=%d errno=%d uid=%u gid=%u mode=%o\n",
+                target, rc, rc ? errno : 0, st.st_uid, st.st_gid, st.st_mode & 07777];
+            if (rc != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                DIR *dir = w_opendir(target.fileSystemRepresentation);
+                [report appendFormat:@"  opendir -> %d errno=%d\n", dir != NULL, dir ? 0 : errno];
+                if (dir) closedir(dir);
+                const char *probe = [target stringByAppendingPathComponent:
+                    @"terminus_posix_test"].fileSystemRepresentation;
+                int fd = w_open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                [report appendFormat:@"  create -> %d errno=%d\n", fd >= 0, fd >= 0 ? 0 : errno];
+                if (fd >= 0) close(fd);
+                int gone = fd >= 0 ? w_unlink(probe) : -1;
+                [report appendFormat:@"  unlink -> %d\n", gone];
+            } else {
+                int fd = w_open(target.fileSystemRepresentation, O_WRONLY | O_APPEND);
+                [report appendFormat:@"  open for write -> %d errno=%d\n", fd >= 0, fd >= 0 ? 0 : errno];
+                if (fd >= 0) close(fd);
+            }
+            lstat(target.fileSystemRepresentation, &st);
+            [report appendFormat:@"  now uid=%u gid=%u mode=%o\n", st.st_uid,
+                st.st_gid, st.st_mode & 07777];
+        }
     }
     const char *tail = terminus_log_tail();
     [report appendFormat:@"--- log ---\n%s\n", tail ?: ""];
@@ -1188,6 +1762,7 @@ __attribute__((constructor)) void TweakInit(void) {
     // again without touching the kernel.
     if (terminus_os_supported() && terminus_consume_cached_tokens()) {
         NSLog(@"[Tweak] Sandbox escaped with cached Terminus tokens");
+        g_own_active = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             runOwnershipSelfTest();
         });
@@ -1200,6 +1775,7 @@ __attribute__((constructor)) void TweakInit(void) {
         object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (!runExploit()) return;
+            g_own_active = terminus_os_supported();
             runOwnershipSelfTest();
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {

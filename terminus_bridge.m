@@ -44,15 +44,27 @@ const char *terminus_last_status(void) {
     }
 }
 
-// The last lines the engine logged, for the alert's Copy button.
+// What the engine logged, for the alert's Copy button: the start of the run
+// (patchfinder result, profile, carrier setup) and its last lines. The part
+// in between is mostly per-write progress.
+static NSMutableArray<NSString *> *gLogHead;
 static NSMutableArray<NSString *> *gLogTail;
+static NSUInteger gLogDropped;
+static const NSUInteger kLogHeadLines = 150;
+static const NSUInteger kLogTailLines = 80;
 
 static void NoteLogLine(NSString *line) {
     @synchronized ([NSFileManager class]) {
+        if (!gLogHead) gLogHead = [NSMutableArray array];
         if (!gLogTail) gLogTail = [NSMutableArray array];
+        if (gLogHead.count < kLogHeadLines) {
+            [gLogHead addObject:line ?: @""];
+            return;
+        }
         [gLogTail addObject:line ?: @""];
-        if (gLogTail.count > 80) {
-            [gLogTail removeObjectsInRange:NSMakeRange(0, gLogTail.count - 80)];
+        if (gLogTail.count > kLogTailLines) {
+            [gLogTail removeObjectAtIndex:0];
+            ++gLogDropped;
         }
     }
 }
@@ -60,7 +72,14 @@ static void NoteLogLine(NSString *line) {
 const char *terminus_log_tail(void) {
     static NSString *joined;
     @synchronized ([NSFileManager class]) {
-        joined = [gLogTail componentsJoinedByString:@"\n"] ?: @"";
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        [lines addObjectsFromArray:gLogHead ?: @[]];
+        if (gLogDropped) {
+            [lines addObject:[NSString stringWithFormat:
+                @"... %lu line(s) left out ...", (unsigned long)gLogDropped]];
+        }
+        [lines addObjectsFromArray:gLogTail ?: @[]];
+        joined = [lines componentsJoinedByString:@"\n"];
         return joined.UTF8String;
     }
 }
@@ -68,7 +87,7 @@ const char *terminus_log_tail(void) {
 const char *terminus_last_log_line(void) {
     static NSString *last;
     @synchronized ([NSFileManager class]) {
-        last = gLogTail.lastObject ?: @"";
+        last = gLogTail.lastObject ?: gLogHead.lastObject ?: @"";
         return last.UTF8String;
     }
 }
@@ -310,11 +329,34 @@ int terminus_take_ownership(NSArray<NSString *> *paths) {
     return terminus_set_owner(paths, getuid(), (gid_t)-1);
 }
 
-int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group) {
-    if (!paths.count || !terminus_os_supported()) return 0;
+static NSString *gOwnershipError;
+
+const char *terminus_ownership_error(void) {
+    static char text[1024];
+    @synchronized ([NSFileManager class]) {
+        strlcpy(text, (gOwnershipError ?: @"").UTF8String ?: "", sizeof text);
+    }
+    return text;
+}
+
+static void SetOwnershipError(NSString *text) {
+    @synchronized ([NSFileManager class]) { gOwnershipError = [text copy]; }
+}
+
+// One kernel session; `next` hands out batches until it returns nil. A batch
+// may depend on the previous one (a directory has to be ours before what is
+// inside it can be examined).
+static int OwnershipSession(uid_t owner, gid_t group,
+                            NSArray<NSString *> *(^next)(void)) {
+    if (!terminus_os_supported()) return 0;
     [KernelLock() lock];
     int result = -1;
     @autoreleasepool {
+        NSArray<NSString *> *paths = next();
+        if (!paths.count) {
+            [KernelLock() unlock];
+            return 0;
+        }
         NSURL *markerURL = StateURL(@".terminus_own_attempt");
         NSString *bootTag = BootIdentity() ?: @"-";
         NSString *saved = [[NSString stringWithContentsOfURL:markerURL
@@ -322,8 +364,10 @@ int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group) {
             stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (saved.length && ![saved isEqualToString:bootTag]) {
-            NSLog(@"[Terminus] ownership changes are off: the device "
-                  @"restarted during one");
+            SetOwnershipError(@"ownership changes are off: the device "
+                @"restarted during one. Delete Documents/.terminus_own_attempt "
+                @"to turn them back on.");
+            NSLog(@"[Terminus] %@", gOwnershipError);
             [KernelLock() unlock];
             return -1;
         }
@@ -336,33 +380,55 @@ int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group) {
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
         if (status == KRWStatusOK) {
+            NSMutableArray<NSString *> *all = [NSMutableArray array];
             NSString *failure = nil;
-            NSArray<NSString *> *changed = krw_apfs_take_ownership(
-                paths, owner, group, logger, &failure);
+            while (paths.count && !failure) {
+                [all addObjectsFromArray:krw_apfs_take_ownership(
+                    paths, owner, group, logger, &failure)];
+                if (!failure) paths = next();
+            }
             int closed = krw_deinit();
             NSLog(@"[Terminus] ownership: %lu changed, krw_deinit=%d%@",
-                  (unsigned long)changed.count, closed,
+                  (unsigned long)all.count, closed,
                   failure ? [@", " stringByAppendingString:failure] : @"");
-            if (changed.count && owner == getuid()) {
+            if (all.count && owner == getuid()) {
                 // Record of what was changed, so it can be put back by hand.
                 NSURL *journalURL = StateURL(@"terminus_owned.txt");
                 NSMutableString *journal = [([NSString
                     stringWithContentsOfURL:journalURL
                     encoding:NSUTF8StringEncoding error:nil] ?: @"")
                     mutableCopy];
-                for (NSString *path in changed) {
+                for (NSString *path in all) {
                     [journal appendFormat:@"%@ %@\n", NSDate.date, path];
                 }
                 [journal writeToURL:journalURL atomically:YES
                            encoding:NSUTF8StringEncoding error:nil];
             }
-            result = (int)changed.count;
+            if (failure) SetOwnershipError(failure);
+            result = failure && !all.count ? -1 : (int)all.count;
         } else {
-            NSLog(@"[Terminus] ownership: krw_init failed (%d): %@", status,
-                  krw_last_error());
+            SetOwnershipError([NSString stringWithFormat:
+                @"krw_init failed (%d): %@", status, krw_last_error()]);
+            NSLog(@"[Terminus] ownership: %@", gOwnershipError);
         }
         [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
     }
     [KernelLock() unlock];
     return result;
+}
+
+int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group) {
+    __block NSArray<NSString *> *pending = paths;
+    return OwnershipSession(owner, group, ^NSArray<NSString *> *{
+        NSArray<NSString *> *batch = pending;
+        pending = nil;
+        return batch;
+    });
+}
+
+int terminus_take_ownership_stepwise(NSString *(^next)(void)) {
+    return OwnershipSession(getuid(), (gid_t)-1, ^NSArray<NSString *> *{
+        NSString *path = next();
+        return path ? @[path] : nil;
+    });
 }
