@@ -322,9 +322,11 @@ static int SandboxEscapeLocked(void) {
     }
 }
 
-// Ownership changes write to kernel heap objects. If the device goes down
-// during one, the marker survives into the next boot and the feature stays
-// off until Documents/.terminus_own_attempt is deleted.
+// Ownership changes write to kernel heap objects. The marker holds the boot
+// it was written in and how many sessions in a row were cut short by a
+// restart. One such restart is forgiven (the app may simply have been killed
+// before an ordinary reboot); after two in a row the feature stays off until
+// Documents/.terminus_own_attempt is deleted.
 int terminus_take_ownership(NSArray<NSString *> *paths) {
     return terminus_set_owner(paths, getuid(), (gid_t)-1);
 }
@@ -363,16 +365,29 @@ static int OwnershipSession(uid_t owner, gid_t group,
             encoding:NSUTF8StringEncoding error:nil]
             stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (saved.length && ![saved isEqualToString:bootTag]) {
-            SetOwnershipError(@"ownership changes are off: the device "
-                @"restarted during one. Delete Documents/.terminus_own_attempt "
-                @"to turn them back on.");
-            NSLog(@"[Terminus] %@", gOwnershipError);
-            [KernelLock() unlock];
-            return -1;
+        NSArray<NSString *> *fields = saved.length
+            ? [saved componentsSeparatedByString:@" "] : @[];
+        NSInteger strikes = 0;
+        if (fields.count) {
+            strikes = fields.count > 1 ? MAX(fields[1].integerValue, 1) : 1;
+            if ([fields[0] isEqualToString:bootTag]) {
+                // Left by this boot: the process died, the device did not.
+                strikes -= 1;
+            } else if (strikes >= 2) {
+                SetOwnershipError(@"ownership changes are off: the device "
+                    @"restarted during one twice in a row. Delete "
+                    @"Documents/.terminus_own_attempt to turn them back on.");
+                NSLog(@"[Terminus] %@", gOwnershipError);
+                [KernelLock() unlock];
+                return -1;
+            } else {
+                NSLog(@"[Terminus] ownership: an earlier session ended in a "
+                      @"restart; trying once more");
+            }
         }
-        [bootTag writeToURL:markerURL atomically:YES
-                   encoding:NSUTF8StringEncoding error:nil];
+        [[NSString stringWithFormat:@"%@ %ld", bootTag, (long)(strikes + 1)]
+            writeToURL:markerURL atomically:YES
+              encoding:NSUTF8StringEncoding error:nil];
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
             NoteLogLine(line);
@@ -431,4 +446,57 @@ int terminus_take_ownership_stepwise(NSString *(^next)(void)) {
         NSString *path = next();
         return path ? @[path] : nil;
     });
+}
+
+int terminus_bundle_window_is_open(void) {
+    return krw_bundle_window_is_open();
+}
+
+int terminus_bundle_window(int open) {
+    if (!terminus_os_supported()) return -1;
+    [KernelLock() lock];
+    int result = -1;
+    @autoreleasepool {
+        // "<boot> <name pointer>", written before the first kernel write and
+        // removed once the name is back.
+        NSURL *stateURL = StateURL(@".terminus_bundle_window");
+        NSString *bootTag = BootIdentity() ?: @"-";
+        uint64_t saved = 0;
+        NSArray<NSString *> *parts = [[[NSString
+            stringWithContentsOfURL:stateURL encoding:NSUTF8StringEncoding
+            error:nil] stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet]
+            componentsSeparatedByString:@" "];
+        if (parts.count == 2 && [parts[0] isEqualToString:bootTag]) {
+            saved = strtoull(parts[1].UTF8String, NULL, 16);
+        }
+        krw_log_block_t logger = ^(NSString *line) {
+            NSLog(@"[Terminus] %@", line);
+            NoteLogLine(line);
+        };
+        int status = krw_init(logger);
+        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        if (status == KRWStatusOK) {
+            NSString *failure = nil;
+            result = krw_bundle_window(open != 0, saved, ^(uint64_t original) {
+                [[NSString stringWithFormat:@"%@ %llx", bootTag, original]
+                    writeToURL:stateURL atomically:YES
+                      encoding:NSUTF8StringEncoding error:nil];
+            }, logger, &failure);
+            int closed = krw_deinit();
+            NSLog(@"[Terminus] bundle window %d: %d, krw_deinit=%d %@", open,
+                  result, closed, failure ?: @"");
+            if (failure) SetOwnershipError(failure);
+            if (!krw_bundle_window_is_open()) {
+                [NSFileManager.defaultManager removeItemAtURL:stateURL
+                                                        error:nil];
+            }
+        } else {
+            SetOwnershipError([NSString stringWithFormat:
+                @"krw_init failed (%d): %@", status, krw_last_error()]);
+            NSLog(@"[Terminus] bundle window: %@", gOwnershipError);
+        }
+    }
+    [KernelLock() unlock];
+    return result;
 }

@@ -15,6 +15,7 @@
 #include <utime.h>
 #include <stdarg.h>
 #include <sys/param.h>
+#include <pthread.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -817,6 +818,10 @@ static NSString *own_path_argument(Method method, int index, void *raw) {
     return path;
 }
 
+static BOOL own_is_bundle_path(NSString *path);
+static BOOL own_window_ensure(BOOL hold, BOOL *openedNow);
+static void own_window_release(void);
+
 // Every hooked method takes at most five register-sized, non-floating
 // arguments, so one forwarder fits all of them.
 static void *hook_own_forward(id self, SEL _cmd, void *a0, void *a1, void *a2,
@@ -827,6 +832,7 @@ static void *hook_own_forward(id self, SEL _cmd, void *a0, void *a1, void *a2,
     const OwnSpec *spec = [[g_own_specs objectForKey:(__bridge id)(void *)method]
         pointerValue];
     void *arguments[5] = {a0, a1, a2, a3, a4};
+    BOOL held = NO;
     if (spec && original) {
         @autoreleasepool {
             BOOL writes = YES;
@@ -836,6 +842,19 @@ static void *hook_own_forward(id self, SEL _cmd, void *a0, void *a1, void *a2,
                                    O_APPEND)) != 0;
             }
             if (writes) {
+                // Foundation does this work with calls that are not rebound,
+                // so a bundle window is opened up front and held.
+                for (int i = 0; i < 2 && !held; ++i) {
+                    if (spec->pathIndex[i] < 0 ||
+                        !(spec->roles[i] & (OwnItem | OwnParent | OwnTree))) {
+                        continue;
+                    }
+                    NSString *path = own_path_argument(method,
+                        spec->pathIndex[i], arguments[spec->pathIndex[i]]);
+                    if (own_is_bundle_path(path.stringByStandardizingPath)) {
+                        held = own_window_ensure(YES, NULL);
+                    }
+                }
                 NSMutableOrderedSet<NSString *> *needed =
                     [NSMutableOrderedSet orderedSet];
                 for (int i = 0; i < 2; ++i) {
@@ -848,9 +867,14 @@ static void *hook_own_forward(id self, SEL _cmd, void *a0, void *a1, void *a2,
             }
         }
     }
-    if (!original) return NULL;
-    return ((void *(*)(id, SEL, void *, void *, void *, void *, void *))
+    if (!original) {
+        if (held) own_window_release();
+        return NULL;
+    }
+    void *result = ((void *(*)(id, SEL, void *, void *, void *, void *, void *))
         original)(self, _cmd, a0, a1, a2, a3, a4);
+    if (held) own_window_release();
+    return result;
 }
 
 static void install_own_hook(Class cls, const OwnSpec *spec) {
@@ -960,10 +984,11 @@ static BOOL own_candidate_allowed(NSString *path, const struct stat *st,
             @"/private/var", nil];   // this file is not ARC
     });
     if ([never containsObject:path]) return NO;
-    // Browsing only takes what root owns: root still reaches its files
-    // whoever owns them, while a daemon running as another user would lose
-    // access to its own data. Modifying something is the user's decision.
-    if (!forWrite && st->st_uid != 0) return NO;
+    // Browsing takes directories only from root: root still reaches them
+    // whoever owns them. A file of another user may be taken for reading as
+    // well; its former owner keeps access through the mirrored mode bits
+    // (see own_keep_former_owner_access). Modifying is the user's decision.
+    if (!forWrite && st->st_uid != 0 && !S_ISREG(st->st_mode)) return NO;
     struct statfs volume;
     if (statfs(path.fileSystemRepresentation, &volume) != 0 ||
         (volume.f_flags & MNT_RDONLY)) return NO;
@@ -1077,6 +1102,21 @@ static NSString *own_absolute(int dirfd, const char *cpath) {
     return path;
 }
 
+// An item taken from a user other than root: that user (a daemon such as
+// CommCenter, running as _wireless) is now "other" for it. Copy the owner
+// bits to the group and other bits so it keeps the access it had: the group
+// is left unchanged, and a member of it is checked against the group bits.
+static void own_keep_former_owner_access(NSString *path, uid_t former,
+                                         const struct stat *now) {
+    if (former == 0 || former == now->st_uid) return;
+    const mode_t mode = now->st_mode & 07777;
+    const mode_t wider = mode | ((mode & S_IRWXU) >> 3) | ((mode & S_IRWXU) >> 6);
+    if (wider == mode) return;
+    int rc = (o_chmod ?: chmod)(path.fileSystemRepresentation, wider);
+    NSLog(@"[Tweak] %@ taken from uid %u: mode %o -> %o (%d)", path, former,
+          mode, wider, rc);
+}
+
 static void own_report_failure(void) {
     NSString *reason = @(terminus_ownership_error());
     if (g_own_alerted) return;
@@ -1089,6 +1129,117 @@ static void own_report_failure(void) {
     });
 }
 
+// App bundles: the sandbox denies every write below this directory, whoever
+// owns the files. A write there opens a window (terminus_bundle_window) that
+// stays open while such writes keep coming and closes after a short pause,
+// when the app leaves the foreground, or at the next launch if the app was
+// killed in between. While it is open no app can be launched (every bundle
+// is seen under a different path), and if this process dies before closing
+// it that lasts until the device restarts, so it is kept as short as
+// possible.
+static NSString *const kOwnBundleRoot = @"/private/var/containers/Bundle/";
+static const CFTimeInterval kOwnWindowIdle = 1.0;
+static pthread_mutex_t g_window_mutex = PTHREAD_MUTEX_INITIALIZER;
+static BOOL g_window_open;
+static BOOL g_window_failed;
+static BOOL g_window_ticking;
+static int g_window_holds;
+static CFAbsoluteTime g_window_touched;
+
+static BOOL own_is_bundle_path(NSString *path) {
+    if (!path.length) return NO;
+    return [path hasPrefix:kOwnBundleRoot] ||
+        [path hasPrefix:@"/var/containers/Bundle/"];
+}
+
+static inline void own_window_touch(void) {
+    if (g_window_open) g_window_touched = CFAbsoluteTimeGetCurrent();
+}
+
+static dispatch_queue_t own_window_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("terminus.bundle-window",
+                                      DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+enum {
+    WindowCloseIdle,    // after the pause, unless an operation holds it
+    WindowCloseSoon,    // now, unless an operation holds it
+    WindowCloseNow,     // now (the app is going away)
+};
+
+static void own_window_close(int how) {
+    pthread_mutex_lock(&g_window_mutex);
+    const BOOL due = how == WindowCloseNow || (g_window_holds == 0 &&
+        (how == WindowCloseSoon ||
+         CFAbsoluteTimeGetCurrent() - g_window_touched >= kOwnWindowIdle));
+    if (g_window_open && due) {
+        t_own_busy = 1;
+        if (terminus_bundle_window(0) == 1 || !terminus_bundle_window_is_open()) {
+            g_window_open = NO;
+        } else {
+            NSLog(@"[Tweak] bundle window did not close, trying again");
+            g_window_touched = CFAbsoluteTimeGetCurrent() - kOwnWindowIdle + 0.5;
+        }
+        t_own_busy = 0;
+    }
+    const BOOL again = g_window_open;
+    if (!again) g_window_ticking = NO;
+    pthread_mutex_unlock(&g_window_mutex);
+    if (again) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4),
+                       own_window_queue(), ^{
+            own_window_close(WindowCloseIdle);
+        });
+    }
+}
+
+// YES when the window is open on return. `hold` keeps it open until
+// own_window_release().
+static BOOL own_window_ensure(BOOL hold, BOOL *openedNow) {
+    if (openedNow) *openedNow = NO;
+    if (!g_own_active || g_window_failed) return NO;
+    pthread_mutex_lock(&g_window_mutex);
+    if (!g_window_open && !g_window_failed) {
+        const int busy = t_own_busy;
+        t_own_busy = 1;
+        NSLog(@"[Tweak] opening the app bundle write window");
+        if (terminus_bundle_window(1) == 1) {
+            g_window_open = YES;
+            if (openedNow) *openedNow = YES;
+        } else {
+            g_window_failed = YES;      // not tried again in this launch
+            own_report_failure();
+        }
+        t_own_busy = busy;
+    }
+    const BOOL open = g_window_open;
+    if (open) {
+        g_window_touched = CFAbsoluteTimeGetCurrent();
+        if (hold) ++g_window_holds;
+        if (!g_window_ticking) {
+            g_window_ticking = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4),
+                           own_window_queue(), ^{
+                own_window_close(WindowCloseIdle);
+            });
+        }
+    }
+    pthread_mutex_unlock(&g_window_mutex);
+    return open;
+}
+
+static void own_window_release(void) {
+    pthread_mutex_lock(&g_window_mutex);
+    if (g_window_holds > 0) --g_window_holds;
+    g_window_touched = CFAbsoluteTimeGetCurrent();
+    pthread_mutex_unlock(&g_window_mutex);
+}
+
 // YES when something changed and the denied call is worth repeating. errno is
 // left as the caller saw it otherwise.
 static BOOL own_unblock_path(NSString *path, int need) {
@@ -1096,10 +1247,16 @@ static BOOL own_unblock_path(NSString *path, int need) {
     const int saved = errno;
     t_own_busy = 1;
     BOOL progress = NO;
+    // The permission checks below are only meaningful once the sandbox lets
+    // the write through.
+    if ((need & ~NeedRead) && own_is_bundle_path(path)) {
+        (void)own_window_ensure(NO, &progress);
+    }
     @autoreleasepool {
         __block NSString *last = nil;
         __block int steps = 0;
         __block BOOL fixed = NO;
+        __block uid_t former = 0;
         NSString *(^next)(void) = ^NSString *{
             if (last) {
                 struct stat st;
@@ -1110,6 +1267,7 @@ static BOOL own_unblock_path(NSString *path, int need) {
                     }
                 } else {
                     fixed = YES;
+                    own_keep_former_owner_access(last, former, &st);
                 }
             }
             [last release];
@@ -1117,6 +1275,9 @@ static BOOL own_unblock_path(NSString *path, int need) {
             if (++steps > 12) return nil;
             last = [own_first_blocker(path, need) retain];
             if (last) {
+                struct stat before;
+                former = lstat(last.fileSystemRepresentation, &before) == 0 ?
+                    before.st_uid : 0;
                 NSLog(@"[Tweak] denied on %@ (need %#x): taking %@", path,
                       need, last);
             }
@@ -1135,7 +1296,7 @@ static BOOL own_unblock_path(NSString *path, int need) {
         }
         // With nothing (left) in the way the call is worth one more try: a
         // chmod of an item that is already ours may have cleared it.
-        progress = fixed || nothingToDo;
+        progress = progress || fixed || nothingToDo;
     }
     t_own_busy = 0;
     if (!progress) errno = saved;
@@ -1182,6 +1343,7 @@ static int w_open(const char *path, int flags, ...) {
         mode = (mode_t)va_arg(list, int);
         va_end(list);
     }
+    if (flags & (O_WRONLY | O_RDWR | O_CREAT)) own_window_touch();
     int fd = o_open(path, flags, mode);
     if (fd < 0 && own_denied() && own_unblock(path, own_open_need(flags))) {
         fd = o_open(path, flags, mode);
@@ -1197,6 +1359,7 @@ static int w_openat(int dirfd, const char *path, int flags, ...) {
         mode = (mode_t)va_arg(list, int);
         va_end(list);
     }
+    if (flags & (O_WRONLY | O_RDWR | O_CREAT)) own_window_touch();
     int fd = o_openat(dirfd, path, flags, mode);
     if (fd < 0 && own_denied() &&
         own_unblock_at(dirfd, path, own_open_need(flags))) {
@@ -1223,11 +1386,17 @@ static DIR *w_opendir(const char *path) {
     return dir;
 }
 
-#define OWN_RETRY(call, unblock) \
+#define OWN_RETRY_QUIET(call, unblock) \
     do { \
         __typeof__(call) result = (call); \
         if (result != 0 && own_denied() && (unblock)) result = (call); \
         return result; \
+    } while (0)
+// For calls that modify: they also keep an open bundle window from closing.
+#define OWN_RETRY(call, unblock) \
+    do { \
+        own_window_touch(); \
+        OWN_RETRY_QUIET(call, unblock); \
     } while (0)
 
 static int own_entry_need(const char *path) {
@@ -1253,13 +1422,13 @@ static int w_fchmodat(int d, const char *p, mode_t m, int f) { OWN_RETRY(o_fchmo
 static int w_lchflags(const char *p, __uint32_t f) { OWN_RETRY(o_lchflags(p, f), own_unblock(p, NeedOwn)); }
 static int w_utime(const char *p, const struct utimbuf *t) { OWN_RETRY(o_utime(p, t), own_unblock(p, NeedOwn)); }
 static int w_setxattr(const char *p, const char *n, const void *v, size_t s, u_int32_t pos, int o) { OWN_RETRY(o_setxattr(p, n, v, s, pos, o), own_unblock(p, NeedWrite)); }
-static int w_stat(const char *p, struct stat *st) { OWN_RETRY(o_stat(p, st), own_unblock(p, 0)); }
-static int w_lstat(const char *p, struct stat *st) { OWN_RETRY(o_lstat(p, st), own_unblock(p, 0)); }
-static int w_fstatat(int d, const char *p, struct stat *st, int f) { OWN_RETRY(o_fstatat(d, p, st, f), own_unblock_at(d, p, 0)); }
-static int w_statfs(const char *p, struct statfs *st) { OWN_RETRY(o_statfs(p, st), own_unblock(p, 0)); }
+static int w_stat(const char *p, struct stat *st) { OWN_RETRY_QUIET(o_stat(p, st), own_unblock(p, 0)); }
+static int w_lstat(const char *p, struct stat *st) { OWN_RETRY_QUIET(o_lstat(p, st), own_unblock(p, 0)); }
+static int w_fstatat(int d, const char *p, struct stat *st, int f) { OWN_RETRY_QUIET(o_fstatat(d, p, st, f), own_unblock_at(d, p, 0)); }
+static int w_statfs(const char *p, struct statfs *st) { OWN_RETRY_QUIET(o_statfs(p, st), own_unblock(p, 0)); }
 // A write check is often only a badge in a listing, so access() opens the
 // way for looking, never for writing.
-static int w_access(const char *p, int m) { OWN_RETRY(o_access(p, m), own_unblock(p, (m & R_OK) ? NeedRead : 0)); }
+static int w_access(const char *p, int m) { OWN_RETRY_QUIET(o_access(p, m), own_unblock(p, (m & R_OK) ? NeedRead : 0)); }
 
 // Giving a file to another user is refused for anyone but root even when it
 // is ours; the request is then served through the kernel like the rest.
@@ -1650,6 +1819,51 @@ static BOOL runExploit(void) {
     return sret == 0;
 }
 
+// Called once the sandbox is open: closes a window an earlier run left open
+// and makes sure none stays open when the app leaves the foreground.
+static void own_window_install(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!terminus_os_supported()) return;
+        dispatch_async(own_window_queue(), ^{
+            if (!terminus_bundle_window_is_open()) return;
+            NSLog(@"[Tweak] bundle window left open by an earlier run");
+            pthread_mutex_lock(&g_window_mutex);
+            g_window_open = YES;
+            pthread_mutex_unlock(&g_window_mutex);
+            own_window_close(WindowCloseNow);
+        });
+        // The app switcher only resigns the app before it can be killed.
+        for (NSNotificationName name in @[
+                 UIApplicationWillResignActiveNotification,
+                 UIApplicationDidEnterBackgroundNotification,
+                 UIApplicationWillTerminateNotification]) {
+            const int how = [name isEqualToString:
+                UIApplicationWillResignActiveNotification] ?
+                WindowCloseSoon : WindowCloseNow;
+            [NSNotificationCenter.defaultCenter addObserverForName:name
+                object:nil queue:nil usingBlock:^(NSNotification *note) {
+                if (!g_window_open) return;
+                UIApplication *app = UIApplication.sharedApplication;
+                __block UIBackgroundTaskIdentifier task =
+                    [app beginBackgroundTaskWithExpirationHandler:^{
+                        [app endBackgroundTask:task];
+                        task = UIBackgroundTaskInvalid;
+                    }];
+                dispatch_async(own_window_queue(), ^{
+                    own_window_close(how);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (task != UIBackgroundTaskInvalid) {
+                            [app endBackgroundTask:task];
+                            task = UIBackgroundTaskInvalid;
+                        }
+                    });
+                });
+            }];
+        }
+    });
+}
+
 #pragma mark - Ownership self-test (launch argument, development only)
 
 // --own-test=<dir>[,<dir>...] creates and removes a directory inside each
@@ -1663,21 +1877,53 @@ static void runOwnershipSelfTest(void) {
         }
     }
     for (NSString *argument in NSProcessInfo.processInfo.arguments) {
-        // --own-restore=<path>:<uid>:<gid>
+        // --own-restore=<path>:<uid>:<gid>[:<octal mode>]
         if (![argument hasPrefix:@"--own-restore="]) continue;
         NSArray<NSString *> *parts = [[argument substringFromIndex:14]
             componentsSeparatedByString:@":"];
-        if (parts.count != 3) continue;
+        if (parts.count != 3 && parts.count != 4) continue;
+        // The kernel-side change lives in memory until the inode is written
+        // again, so a plain restore can silently revert. For a regular file:
+        // own it, open it for writing, set the mode, hand it back, then
+        // rewrite its first byte through the descriptor opened earlier. That
+        // write is allowed by the descriptor and stores the inode as it is
+        // now. A directory has no such write and is restored in memory only.
+        const char *restorePath = parts[0].fileSystemRepresentation;
+        struct stat before = {0};
+        int durableFD = -1;
+        if (lstat(restorePath, &before) == 0 && S_ISREG(before.st_mode)) {
+            if (before.st_uid != getuid()) {
+                terminus_set_owner(@[parts[0]], getuid(), (gid_t)-1);
+            }
+            chmod(restorePath, (before.st_mode & 07777) | S_IRUSR | S_IWUSR);
+            durableFD = open(restorePath, O_RDWR | O_NOFOLLOW);
+        }
+        if (parts.count == 4) {
+            chmod(restorePath, (mode_t)strtoul(parts[3].UTF8String, NULL, 8));
+        }
         int restored = terminus_set_owner(@[parts[0]],
             (uid_t)parts[1].intValue, (gid_t)parts[2].intValue);
+        int durable = -1;
+        if (durableFD >= 0) {
+            char byte = 0;
+            if (pread(durableFD, &byte, 1, 0) == 1 &&
+                pwrite(durableFD, &byte, 1, 0) == 1) {
+                durable = fsync(durableFD);
+            }
+            close(durableFD);
+        }
         struct stat st = {0};
         lstat(parts[0].fileSystemRepresentation, &st);
-        [[NSString stringWithFormat:@"restore %@ -> %d, now uid=%u gid=%u\n",
-            parts[0], restored, st.st_uid, st.st_gid]
+        [[NSString stringWithFormat:@"restore %@ -> %d, now uid=%u gid=%u mode=%o durable=%d\n",
+            parts[0], restored, st.st_uid, st.st_gid, st.st_mode & 07777, durable]
             writeToFile:[NSHomeDirectory() stringByAppendingPathComponent:
                 [NSString stringWithFormat:@"Documents/own_restore_%@.txt",
                     parts[0].lastPathComponent]]
              atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--own-reset"]) {
+        unlink([NSHomeDirectory() stringByAppendingPathComponent:
+            @"Documents/.terminus_own_attempt"].fileSystemRepresentation);
     }
     BOOL dry = [NSProcessInfo.processInfo.arguments containsObject:@"--own-dry"];
     NSMutableString *report = [NSMutableString string];
@@ -1738,6 +1984,139 @@ static void runOwnershipSelfTest(void) {
                 st.st_gid, st.st_mode & 07777];
         }
     }
+    // --own-read=<file>[,<file>...]: open for reading only.
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        if (![argument hasPrefix:@"--own-read="]) continue;
+        for (NSString *target in [[argument substringFromIndex:11]
+                 componentsSeparatedByString:@","]) {
+            struct stat st = {0};
+            int rc = w_lstat(target.fileSystemRepresentation, &st);
+            [report appendFormat:@"%@ lstat=%d errno=%d uid=%u gid=%u mode=%o\n",
+                target, rc, rc ? errno : 0, st.st_uid, st.st_gid, st.st_mode & 07777];
+            if (rc != 0) continue;
+            int fd = w_open(target.fileSystemRepresentation, O_RDONLY);
+            char byte = 0;
+            ssize_t got = fd >= 0 ? read(fd, &byte, 1) : -1;
+            [report appendFormat:@"  open for read -> %d errno=%d read=%zd\n",
+                fd >= 0, fd >= 0 ? 0 : errno, got];
+            if (fd >= 0) close(fd);
+            lstat(target.fileSystemRepresentation, &st);
+            [report appendFormat:@"  now uid=%u gid=%u mode=%o\n", st.st_uid,
+                st.st_gid, st.st_mode & 07777];
+        }
+    }
+    // --own-why=<path>[,<path>...]: what the denial looks like, nothing changed.
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        if (![argument hasPrefix:@"--own-why="]) continue;
+        for (NSString *target in [[argument substringFromIndex:10]
+                 componentsSeparatedByString:@","]) {
+            const char *fs = target.fileSystemRepresentation;
+            struct stat st = {0};
+            int rc = lstat(fs, &st);
+            [report appendFormat:@"%@ lstat=%d errno=%d uid=%u gid=%u mode=%o flags=%#x\n",
+                target, rc, rc ? errno : 0, st.st_uid, st.st_gid,
+                st.st_mode & 07777, st.st_flags];
+            int r = access(fs, R_OK), re = errno;
+            int w = access(fs, W_OK), we = errno;
+            int x = access(fs, X_OK), xe = errno;
+            [report appendFormat:@"  access r=%d(%d) w=%d(%d) x=%d(%d)\n",
+                r, r ? re : 0, w, w ? we : 0, x, x ? xe : 0];
+            struct statfs volume = {0};
+            int sf = statfs(fs, &volume);
+            [report appendFormat:@"  statfs=%d flags=%#x on %s\n", sf,
+                volume.f_flags, volume.f_mntonname];
+            if (rc == 0 && S_ISDIR(st.st_mode)) {
+                NSArray *names = [NSFileManager.defaultManager
+                    contentsOfDirectoryAtPath:target error:nil];
+                [report appendFormat:@"  %lu entries: %@\n",
+                    (unsigned long)names.count,
+                    [[names subarrayWithRange:NSMakeRange(0, MIN(names.count, 6))]
+                        componentsJoinedByString:@" | "]];
+                const char *probe = [target stringByAppendingPathComponent:
+                    @"terminus_why_test"].fileSystemRepresentation;
+                int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0644);
+                [report appendFormat:@"  plain create -> %d errno=%d\n", fd >= 0,
+                    fd >= 0 ? 0 : errno];
+                if (fd >= 0) { close(fd); unlink(probe); }
+            } else if (rc == 0) {
+                int fd = open(fs, O_WRONLY | O_APPEND);
+                [report appendFormat:@"  plain open for write -> %d errno=%d\n",
+                    fd >= 0, fd >= 0 ? 0 : errno];
+                if (fd >= 0) close(fd);
+            }
+            NSString *absolute = own_absolute(AT_FDCWD, fs);
+            [report appendFormat:@"  absolute=%@ blocker(write)=%@ blocker(entry)=%@ allowed=%d\n",
+                absolute, own_first_blocker(absolute, NeedWrite),
+                own_first_blocker([absolute stringByAppendingPathComponent:@"x"],
+                                  NeedCreate),
+                own_candidate_allowed(absolute, &st, YES)];
+        }
+    }
+    // --bundle-test=<directory inside an app bundle>: create, rewrite and
+    // remove a file there through the rebound libc calls, then copy a file
+    // in and remove it through Filza's file manager, then wait for the
+    // window to close.
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        if (![argument hasPrefix:@"--bundle-test="]) continue;
+        NSString *folder = [argument substringFromIndex:14];
+        const char *probe = [folder stringByAppendingPathComponent:
+            @"terminus_bundle_test"].fileSystemRepresentation;
+        CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+        int fd = w_open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        ssize_t wrote = fd >= 0 ? write(fd, "terminus", 8) : -1;
+        [report appendFormat:@"bundle create -> %d errno=%d wrote=%zd (%.0f ms) window=%d\n",
+            fd >= 0, fd >= 0 ? 0 : errno, wrote,
+            (CFAbsoluteTimeGetCurrent() - began) * 1000, g_window_open];
+        if (fd >= 0) close(fd);
+        fd = w_open(probe, O_WRONLY | O_APPEND);
+        [report appendFormat:@"bundle reopen for write -> %d errno=%d\n",
+            fd >= 0, fd >= 0 ? 0 : errno];
+        if (fd >= 0) close(fd);
+        int gone = w_unlink(probe);
+        [report appendFormat:@"bundle unlink -> %d errno=%d\n", gone,
+            gone ? errno : 0];
+        sleep(4);
+        [report appendFormat:@"after 4 s: window=%d kernel says open=%d\n",
+            g_window_open, terminus_bundle_window_is_open()];
+        NSString *source = [NSHomeDirectory()
+            stringByAppendingPathComponent:@"Documents/own_test.txt"];
+        NSString *pasted = [folder
+            stringByAppendingPathComponent:@"terminus_paste_test.txt"];
+        NSError *error = nil;
+        began = CFAbsoluteTimeGetCurrent();
+        BOOL copied = [(NSFileManager *)manager copyItemAtPath:source
+                                                        toPath:pasted
+                                                         error:&error];
+        [report appendFormat:@"manager copy -> %d %@ (%.0f ms) window=%d\n",
+            copied, error.localizedDescription ?: @"",
+            (CFAbsoluteTimeGetCurrent() - began) * 1000, g_window_open];
+        error = nil;
+        BOOL removed = [(NSFileManager *)manager removeItemAtPath:pasted
+                                                            error:&error];
+        [report appendFormat:@"manager remove -> %d %@\n", removed,
+            error.localizedDescription ?: @""];
+        sleep(4);
+        [report appendFormat:@"after 4 s: window=%d kernel says open=%d\n",
+            g_window_open, terminus_bundle_window_is_open()];
+    }
+    // --bundle-stuck: open the window and die, as a crash would.
+    // --bundle-check: report whether a window is open a few seconds in.
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--bundle-stuck"]) {
+        BOOL opened = own_window_ensure(YES, NULL);
+        [[NSString stringWithFormat:@"stuck: opened=%d kernel says open=%d\n",
+            opened, terminus_bundle_window_is_open()]
+            writeToFile:[NSHomeDirectory() stringByAppendingPathComponent:
+                @"Documents/own_stuck.txt"]
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        _exit(0);
+    }
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--bundle-check"]) {
+        [report appendFormat:@"at launch: kernel says open=%d\n",
+            terminus_bundle_window_is_open()];
+        sleep(5);
+        [report appendFormat:@"5 s later: kernel says open=%d window=%d\n",
+            terminus_bundle_window_is_open(), g_window_open];
+    }
     const char *tail = terminus_log_tail();
     [report appendFormat:@"--- log ---\n%s\n", tail ?: ""];
     [report writeToFile:[NSHomeDirectory()
@@ -1763,6 +2142,7 @@ __attribute__((constructor)) void TweakInit(void) {
     if (terminus_os_supported() && terminus_consume_cached_tokens()) {
         NSLog(@"[Tweak] Sandbox escaped with cached Terminus tokens");
         g_own_active = YES;
+        own_window_install();
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             runOwnershipSelfTest();
         });
@@ -1776,6 +2156,7 @@ __attribute__((constructor)) void TweakInit(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (!runExploit()) return;
             g_own_active = terminus_os_supported();
+            own_window_install();
             runOwnershipSelfTest();
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {

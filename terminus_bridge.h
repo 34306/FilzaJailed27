@@ -48,6 +48,13 @@ int terminus_set_owner(NSArray<NSString *> *paths, uid_t owner, gid_t group);
 // returns nil.
 int terminus_take_ownership_stepwise(NSString *(^next)(void));
 
+// App bundles are write-protected by the sandbox whoever owns the files.
+// Opens (1) or closes (0) the window during which they can be modified;
+// returns 1 on success, -1 on failure. Closing also repairs a window an
+// earlier run left open.
+int terminus_bundle_window(int open);
+int terminus_bundle_window_is_open(void);
+
 // Why the last ownership change failed in the kernel engine; empty if none.
 const char *terminus_ownership_error(void);
 #endif

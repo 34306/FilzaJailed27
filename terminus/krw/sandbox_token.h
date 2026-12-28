@@ -34,4 +34,14 @@ FOUNDATION_EXPORT NSArray<NSString *> *krw_apfs_take_ownership(
     krw_log_block_t _Nullable logger,
     NSString *_Nullable *_Nullable failure);
 
+/// Opens or closes the app-bundle write window (see the implementation).
+/// `savedOriginal` is the name pointer recorded by an earlier run that left
+/// the window open, or 0. `willOpen` runs before the first kernel write.
+/// 1 = done, -1 = failed.
+FOUNDATION_EXPORT int krw_bundle_window(BOOL open, uint64_t savedOriginal,
+    void (^_Nullable willOpen)(uint64_t original),
+    krw_log_block_t _Nullable logger, NSString *_Nullable *_Nullable failure);
+/// YES when the kernel currently reports the stand-in path. No kernel access.
+FOUNDATION_EXPORT BOOL krw_bundle_window_is_open(void);
+
 NS_ASSUME_NONNULL_END
