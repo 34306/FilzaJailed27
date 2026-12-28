@@ -1,3 +1,4 @@
+#import <objc/message.h>
 #import "terminus_bridge.h"
 
 #import <Foundation/Foundation.h>
@@ -452,8 +453,30 @@ int terminus_bundle_window_is_open(void) {
     return krw_bundle_window_is_open();
 }
 
+// A13 and A14: one kernel write takes seconds there instead of
+// milliseconds, so the directory name stays swapped, and for a moment
+// empty, far longer than on the chips this was run on. An iPhone 11
+// restarted during a paste into an app bundle (#124), so the window is not
+// opened on these chips until that is understood.
+static BOOL BundleWindowTooSlow(void) {
+    Class info = NSClassFromString(@"_ANEDeviceInfo");
+    SEL subType = NSSelectorFromString(@"aneSubType");
+    if (![(id)info respondsToSelector:subType]) return NO;
+    NSString *value = ((id (*)(id, SEL))objc_msgSend)((id)info, subType);
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSString *lower = value.lowercaseString;
+    return [lower isEqualToString:@"h11"] || [lower isEqualToString:@"h12"] ||
+        [lower isEqualToString:@"h13"];
+}
+
 int terminus_bundle_window(int open) {
     if (!terminus_os_supported()) return -1;
+    if (open && BundleWindowTooSlow()) {
+        SetOwnershipError(@"Writing into app bundles is turned off on A13 "
+            @"and A14 devices for now: it restarted an iPhone 11 (issue "
+            @"#124). Other folders are not affected.");
+        return -1;
+    }
     [KernelLock() lock];
     int result = -1;
     @autoreleasepool {
