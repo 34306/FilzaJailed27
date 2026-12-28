@@ -1327,6 +1327,29 @@ static BOOL own_unblock_at(int dirfd, const char *path, int need) {
     return own_unblock_path(own_absolute(dirfd, path), need);
 }
 
+// Paste and move begin with -[TGNetworkOperationObject accessOK], a plain
+// access(W_OK) on the destination folder that ends the operation with
+// "Permission denied" before anything is attempted. w_access() leaves write
+// checks alone on purpose, so the way is opened here, where the intent to
+// write is certain.
+static IMP orig_accessOK;
+static BOOL hook_accessOK(id self, SEL _cmd) {
+    @autoreleasepool {
+        SEL parent = NSSelectorFromString(@"parentUrl");
+        SEL local = NSSelectorFromString(@"destIsLocal");
+        if ([self respondsToSelector:parent] && [self respondsToSelector:local] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(self, local)) {
+            NSURL *url = ((id (*)(id, SEL))objc_msgSend)(self, parent);
+            NSString *path = [url isKindOfClass:NSURL.class] ? url.relativePath : nil;
+            if (path.length && (o_access ?: access)(path.fileSystemRepresentation, W_OK) != 0 &&
+                own_denied()) {
+                own_unblock(path.fileSystemRepresentation, NeedWrite);
+            }
+        }
+    }
+    return ((BOOL (*)(id, SEL))orig_accessOK)(self, _cmd);
+}
+
 static int own_open_need(int flags) {
     int need = (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) ?
         NeedWrite : NeedRead;
@@ -1684,6 +1707,15 @@ static void installHooks(void) {
     }
 
     installOwnershipHooks();
+    if (terminus_os_supported()) {
+        Method check = class_getInstanceMethod(
+            NSClassFromString(@"TGNetworkOperationObject"),
+            NSSelectorFromString(@"accessOK"));
+        if (check) {
+            orig_accessOK = method_getImplementation(check);
+            method_setImplementation(check, (IMP)hook_accessOK);
+        }
+    }
     installDenialHooks();
     NSLog(@"[Tweak] All hooks installed");
 }
@@ -2097,6 +2129,81 @@ static void runOwnershipSelfTest(void) {
             error.localizedDescription ?: @""];
         sleep(4);
         [report appendFormat:@"after 4 s: window=%d kernel says open=%d\n",
+            g_window_open, terminus_bundle_window_is_open()];
+    }
+    // --paste-test=<directory>: paste a file in and move it back out the
+    // way the file browser does, through TGLocalFileManager.
+    for (NSString *argument in NSProcessInfo.processInfo.arguments) {
+        if (![argument hasPrefix:@"--paste-test="]) continue;
+        NSString *folder = [argument substringFromIndex:13];
+        NSString *documents = [NSHomeDirectory()
+            stringByAppendingPathComponent:@"Documents"];
+        NSString *source = [documents
+            stringByAppendingPathComponent:@"terminus_paste_src.txt"];
+        [@"terminus paste test\n" writeToFile:source atomically:YES
+            encoding:NSUTF8StringEncoding error:nil];
+        NSString *pasted = [folder
+            stringByAppendingPathComponent:@"terminus_paste_src.txt"];
+        NSString *back = [documents
+            stringByAppendingPathComponent:@"terminus_paste_back.txt"];
+        unlink(back.fileSystemRepresentation);
+        id local = ((id (*)(id, SEL))objc_msgSend)(
+            (id)NSClassFromString(@"TGLocalFileManager"),
+            NSSelectorFromString(@"sharedInstance"));
+        NSArray *steps = @[
+            @[@"copyFileAtURL:toURL:progressBlock:completionBlock:", source, pasted],
+            @[@"moveFileAtURL:toURL:progressBlock:completionBlock:", pasted, back],
+        ];
+        {
+            // What the browser checks first.
+            id rfm = ((id (*)(id, SEL))objc_msgSend)(
+                (id)NSClassFromString(@"TGRootFileManager"),
+                NSSelectorFromString(@"sharedManager"));
+            int before = ((int (*)(id, SEL, id, int))objc_msgSend)(
+                rfm, NSSelectorFromString(@"access:mode:"), folder, W_OK);
+            int beforeErrno = before ? errno : 0;
+            id operation = [NSClassFromString(@"TGNetworkCopyOperationObject") new];
+            ((void (*)(id, SEL, id))objc_msgSend)(operation,
+                NSSelectorFromString(@"setParentUrl:"),
+                [NSURL fileURLWithPath:folder]);
+            ((void (*)(id, SEL, id))objc_msgSend)(operation,
+                NSSelectorFromString(@"setFromUrl:"),
+                [NSURL fileURLWithPath:source]);
+            BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(operation,
+                NSSelectorFromString(@"accessOK"));
+            [report appendFormat:@"access W_OK before -> %d errno=%d; accessOK -> %d window=%d\n",
+                before, beforeErrno, ok, g_window_open];
+        }
+        for (NSArray *step in steps) {
+            __block BOOL done = NO;
+            __block NSString *outcome = @"";
+            CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+            ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(
+                local, NSSelectorFromString(step[0]),
+                [NSURL fileURLWithPath:step[1]], [NSURL fileURLWithPath:step[2]],
+                ^(id a, float b, id c) {},
+                ^(void *result, NSError *error, void *extra) {
+                    outcome = [[NSString alloc] initWithFormat:
+                        @"result=%p error=%@", result, error];
+                    done = YES;
+                });
+            while (!done && CFAbsoluteTimeGetCurrent() - began < 20) {
+                if (NSThread.isMainThread) {
+                    [NSRunLoop.currentRunLoop runUntilDate:
+                        [NSDate dateWithTimeIntervalSinceNow:0.05]];
+                } else {
+                    usleep(50000);
+                }
+            }
+            struct stat st;
+            [report appendFormat:@"%@ -> done=%d %@ dest exists=%d (%.0f ms) window=%d main=%d\n",
+                step[0], done, outcome,
+                lstat([step[2] fileSystemRepresentation], &st) == 0,
+                (CFAbsoluteTimeGetCurrent() - began) * 1000, g_window_open,
+                NSThread.isMainThread];
+        }
+        sleep(3);
+        [report appendFormat:@"after 3 s: window=%d kernel says open=%d\n",
             g_window_open, terminus_bundle_window_is_open()];
     }
     // --bundle-stuck: open the window and die, as a crash would.
