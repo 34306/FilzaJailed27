@@ -60,7 +60,7 @@ static NSString *const KRWCloneMLIRBase64 =
     @"dXJjZXMvTWV0YWxQZXJmb3JtYW5jZVNoYWRlcnNHcmFwaC9tcHNncmFwaC9NZXRhbFBlcmZvcm1hbmNlU2hhZGVyc0dyYXBo"
     @"L0NvcmUvRmlsZXMvTVBTR3JhcGhVdGlsaXRpZXMubW0ACBUFBQEBCwGLAY0B";
 
-static BOOL KRWNeedsLegacyMPSDialectVersion(void);
+static NSString *KRWSysctlString(const char *name);
 
 // The ANE architecture of this device as aned names it: "h12" on A13, "h13"
 // on A14, and so on. The clone package must name the device's own
@@ -89,8 +89,12 @@ static NSString *KRWCloneCarrierName(void) {
         KRWCloneArchitecture().uppercaseString];
 }
 
-static NSData *KRWH12CloneMLIR(void) {
-    static NSData *mlir;
+// The envelope in the MPS dialect this OS build's compiler accepts. The
+// pinned bytes were emitted against dialect 1.3.14 (patch varint 0x1d at
+// 0x1b); 27.0.x compilers ship 1.3.13 (0x1b) and reject the newer one.
+static NSData *KRWCloneMLIR(BOOL legacyDialect) {
+    static NSData *current;
+    static NSData *legacy;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSData *decoded = [[NSData alloc]
@@ -109,19 +113,19 @@ static NSData *KRWH12CloneMLIR(void) {
             [retargeted replaceBytesInRange:range
                                   withBytes:replacement.bytes
                                      length:replacement.length];
-            if (KRWNeedsLegacyMPSDialectVersion() &&
-                retargeted.length > 0x1b) {
-                uint8_t *bytes = retargeted.mutableBytes;
-                if (bytes[0x1b] == 0x1d) {
-                    // MPS dialect 1.3.14 (patch varint 0x1d) -> 1.3.13
-                    // (0x1b). The 24A446 compiler rejects newer versions.
-                    bytes[0x1b] = 0x1b;
-                }
+            current = [retargeted copy];
+            uint8_t *bytes = retargeted.mutableBytes;
+            if (retargeted.length > 0x1b && bytes[0x1b] == 0x1d) {
+                bytes[0x1b] = 0x1b;
+                legacy = [retargeted copy];
             }
-            mlir = [retargeted copy];
         }
     });
-    return mlir;
+    return legacyDialect ? (legacy ?: current) : current;
+}
+
+static NSData *KRWH12CloneMLIR(void) {
+    return KRWCloneMLIR(NO);
 }
 
 static NSString *KRWSysctlString(const char *name) {
@@ -139,27 +143,38 @@ static NSString *KRWSysctlString(const char *name) {
 }
 
 static BOOL KRWNeedsH12CloneTransport(void) {
+    // A13 (H12) and A14 (H13) need the compiler-clone route on every build.
+    // Handed over directly, their carrier comes back with the same "no
+    // memory" rejection a completed store gives, but nothing is stored:
+    // every 27.0.x report from these chips shows writes with no effect,
+    // while the same phones work on 24B156, where they already took this
+    // route (A13 by this rule, A14 after error 57). Any other device that
+    // gets error 57 switches at its first load; see loadModelData:.
+    // Self-test: take the clone route on a chip that does not need it.
+    if ([NSProcessInfo.processInfo.arguments
+            containsObject:@"--krw-force-clone"]) return YES;
+    Class info = NSClassFromString(@"_ANEDeviceInfo");
+    SEL subType = NSSelectorFromString(@"aneSubType");
+    if ([(id)info respondsToSelector:subType]) {
+        NSString *value = ((id (*)(id, SEL))objc_msgSend)((id)info, subType);
+        if ([value isKindOfClass:NSString.class]) {
+            NSString *lower = value.lowercaseString;
+            if ([lower isEqualToString:@"h12"] ||
+                [lower isEqualToString:@"h13"]) {
+                return YES;
+            }
+        }
+    }
     NSString *machine = KRWSysctlString("hw.machine");
     NSString *build = KRWSysctlString("kern.osversion");
-    // A13 H12 targets need the compiler-clone route on 27.2.x: the direct
-    // precompiled loader rejects their carrier at program create. Any other
-    // device that gets the same rejection (error 57) switches to this route
-    // at its first load; see loadModelData:.
-    //
-    // iPhone12,8 on 24A446 used to be listed here. Its static profile was
-    // never run on a device (its HOST_VM_INFO64 data address was 0x8000 off
-    // the kernelcache's own table), and iPhone12,1 on the same build, with
-    // the same chip and byte-identical driver code, gets through krw_init on
-    // the direct route, while the SE kept panicking on this one.
     return ([machine hasPrefix:@"iPhone12,"] &&
             [build isEqualToString:@"24B156"]);
 }
 
-static BOOL KRWNeedsLegacyMPSDialectVersion(void) {
-    // 24A446's ANE compiler ships the MPS dialect at 1.3.13; the pinned
-    // envelope was emitted against 1.3.14 and is rejected as too new.
-    return [KRWSysctlString("hw.machine") isEqualToString:@"iPhone12,8"] &&
-        [KRWSysctlString("kern.osversion") isEqualToString:@"24A446"];
+// Which envelope dialect to offer first. The other one is tried when the
+// compiler service refuses this one.
+static BOOL KRWPrefersLegacyMPSDialect(void) {
+    return [KRWSysctlString("kern.osversion") hasPrefix:@"24A"];
 }
 
 static NSLock *KRWLoadJournalLock(void) {
@@ -485,6 +500,8 @@ static BOOL KRWDirectLoadClonedModel(
     NSUInteger _sequence;
     BOOL _useH12CloneTransport;
     BOOL _cloneFallbackTried;
+    BOOL _cloneLegacyDialect;
+    BOOL _cloneDialectSettled;
     BOOL _stopReadRetriesAfterObservedStore;
     BOOL _started;
 }
@@ -615,6 +632,7 @@ static BOOL KRWDirectLoadClonedModel(
         }
 
         _useH12CloneTransport = KRWNeedsH12CloneTransport();
+        _cloneLegacyDialect = KRWPrefersLegacyMPSDialect();
         if (_useH12CloneTransport) {
             SEL modelWithConstants =
                 NSSelectorFromString(@"modelAtURL:key:mpsConstants:");
@@ -659,7 +677,10 @@ static BOOL KRWDirectLoadClonedModel(
         KRWResetLoadJournal();
         KRWAppendLoadJournal([NSString stringWithFormat:
             @"TRANSPORT_START qos=%u mode=%@", _qos,
-            _useH12CloneTransport ? @"h12-compiler-clone" : @"direct"]);
+            _useH12CloneTransport
+                ? [NSString stringWithFormat:@"compiler-clone arch=%@ legacy_dialect=%d",
+                    KRWCloneArchitecture(), _cloneLegacyDialect]
+                : @"direct"]);
         _started = YES;
         return YES;
     }
@@ -947,7 +968,7 @@ static BOOL KRWDirectLoadClonedModel(
         dataWithPropertyList:compilerPlist
                       format:NSPropertyListXMLFormat_v1_0
                      options:0 error:&setupError];
-    NSData *mlirData = KRWH12CloneMLIR();
+    NSData *mlirData = KRWCloneMLIR(_cloneLegacyDialect);
     NSURL *compilerURL = [packageURL
         URLByAppendingPathComponent:@"compiler_options.plist"];
     NSURL *mlirURL = [packageURL
@@ -1004,16 +1025,28 @@ static BOOL KRWDirectLoadClonedModel(
             : ([compiledInputObject isKindOfClass:NSString.class]
                 ? compiledInputObject : nil);
     KRWAppendLoadJournal([NSString stringWithFormat:
-        @"CLONE_COMPILE seq=%lu tag=%@ ok=%d input=%@ error=%@",
-        (unsigned long)sequence, tag, compiled,
+        @"CLONE_COMPILE seq=%lu tag=%@ ok=%d legacy_dialect=%d input=%@ error=%@",
+        (unsigned long)sequence, tag, compiled, _cloneLegacyDialect,
         compiledInput ?: @"<nil>", KRWErrorChain(compileError)]);
     if (!compiled || compiledInput.length == 0) {
         [fileManager removeItemAtURL:packageURL error:nil];
+        // Nothing has reached the driver yet: the compiler service refused
+        // the envelope. Offer the other MPS dialect once per session.
+        if (!_cloneDialectSettled &&
+            KRWCloneMLIR(YES) != KRWCloneMLIR(NO)) {
+            _cloneDialectSettled = YES;
+            _cloneLegacyDialect = !_cloneLegacyDialect;
+            KRWAppendLoadJournal([NSString stringWithFormat:
+                @"CLONE_DIALECT_SWITCH seq=%lu tag=%@ legacy_dialect=%d",
+                (unsigned long)sequence, tag, _cloneLegacyDialect]);
+            return [self loadH12ClonedModelData:data tag:tag error:error];
+        }
         if (error) *error = compileError ?: KRWTransportError(
             26, @"H12 compiler service did not return a clone path");
         return nil;
     }
 
+    _cloneDialectSettled = YES;
     NSString *cloneDirectory =
         [compiledInput stringByDeletingLastPathComponent];
     NSString *clonedCarrierPath = [cloneDirectory
