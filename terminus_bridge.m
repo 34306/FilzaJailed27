@@ -9,6 +9,43 @@
 #import "terminus/krw/krw.h"
 #import "terminus/krw/sandbox_token.h"
 
+// A kernel session has to be closed by the process that opened it: an
+// interrupted one leaves kernel state redirected (the next session hangs
+// until a reboot, and on the socket carrier closing the app first can
+// restart the device). Sessions take a fraction of a second to a few
+// seconds; background time keeps iOS from suspending the app in the middle
+// of one when the user leaves it.
+static NSUInteger gSessionTask;     // UIBackgroundTaskInvalid is 0
+static void SessionTaskEnd(void) {
+    id app = ((id (*)(id, SEL))objc_msgSend)(
+        (id)NSClassFromString(@"UIApplication"),
+        NSSelectorFromString(@"sharedApplication"));
+    if (app && gSessionTask) {
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(
+            app, NSSelectorFromString(@"endBackgroundTask:"), gSessionTask);
+    }
+    gSessionTask = 0;
+}
+static int SessionInit(krw_log_block_t logger) {
+    Class application = NSClassFromString(@"UIApplication");
+    id app = application ? ((id (*)(id, SEL))objc_msgSend)(
+        (id)application, NSSelectorFromString(@"sharedApplication")) : nil;
+    if (app && !gSessionTask) {
+        gSessionTask = ((NSUInteger (*)(id, SEL, id, id))objc_msgSend)(
+            app, NSSelectorFromString(
+                @"beginBackgroundTaskWithName:expirationHandler:"),
+            @"kernel session", nil);
+    }
+    int status = krw_init(logger);
+    if (status != KRWStatusOK) SessionTaskEnd();
+    return status;
+}
+static int SessionDeinit(void) {
+    int closed = krw_deinit();
+    SessionTaskEnd();
+    return closed;
+}
+
 extern int64_t sandbox_extension_consume(const char *token);
 
 static NSString *SysctlString(const char *name) {
@@ -265,15 +302,14 @@ static int SandboxEscapeLocked(void) {
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
             NoteLogLine(line);
-            if ([line containsString:@"KASLR KERNELCACHE downloading"]) {
+            if ([line containsString:@"KASLR downloading exact"]) {
                 arm(NO);
-            } else if ([line containsString:@"KASLR KERNELCACHE downloaded"] ||
-                       [line containsString:@"KASLR KERNELCACHE download failed"]) {
+            } else if ([line containsString:@"KASLR kernelcache downloaded"] ||
+                       [line containsString:@"KASLR kernelcache download failed"]) {
                 arm(YES);
             }
         };
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        int status = SessionInit(logger);
         if (status != KRWStatusOK) {
             NSString *build = SysctlString("kern.osversion") ?: @"";
             unichar last = build.length ?
@@ -300,7 +336,7 @@ static int SandboxEscapeLocked(void) {
         NSString *failure = nil;
         NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(
             @[@"/", @"/private/var"], logger, &failure);
-        int closed = krw_deinit();
+        int closed = SessionDeinit();
         NSLog(@"[Terminus] krw_deinit=%d", closed);
         [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];
         if (!tokens.count) {
@@ -393,8 +429,7 @@ static int OwnershipSession(uid_t owner, gid_t group,
             NSLog(@"[Terminus] %@", line);
             NoteLogLine(line);
         };
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        int status = SessionInit(logger);
         if (status == KRWStatusOK) {
             NSMutableArray<NSString *> *all = [NSMutableArray array];
             NSString *failure = nil;
@@ -403,7 +438,7 @@ static int OwnershipSession(uid_t owner, gid_t group,
                     paths, owner, group, logger, &failure)];
                 if (!failure) paths = next();
             }
-            int closed = krw_deinit();
+            int closed = SessionDeinit();
             NSLog(@"[Terminus] ownership: %lu changed, krw_deinit=%d%@",
                   (unsigned long)all.count, closed,
                   failure ? [@", " stringByAppendingString:failure] : @"");
@@ -453,31 +488,8 @@ int terminus_bundle_window_is_open(void) {
     return krw_bundle_window_is_open();
 }
 
-// A13 and A14: one kernel write takes seconds there instead of
-// milliseconds, so the directory name stays swapped far longer than on the
-// chips this was run on. The restart of an iPhone 11 during a paste into an
-// app bundle (#124) came from its write route (see
-// KRWCapabilityCleanZeroWrite), which krw_bundle_window() now refuses on any
-// chip; these chips stay off as well until one of them has run it.
-static BOOL BundleWindowTooSlow(void) {
-    Class info = NSClassFromString(@"_ANEDeviceInfo");
-    SEL subType = NSSelectorFromString(@"aneSubType");
-    if (![(id)info respondsToSelector:subType]) return NO;
-    NSString *value = ((id (*)(id, SEL))objc_msgSend)((id)info, subType);
-    if (![value isKindOfClass:NSString.class]) return NO;
-    NSString *lower = value.lowercaseString;
-    return [lower isEqualToString:@"h11"] || [lower isEqualToString:@"h12"] ||
-        [lower isEqualToString:@"h13"];
-}
-
 int terminus_bundle_window(int open) {
     if (!terminus_os_supported()) return -1;
-    if (open && BundleWindowTooSlow()) {
-        SetOwnershipError(@"Writing into app bundles is turned off on A13 "
-            @"and A14 devices for now: it restarted an iPhone 11 (issue "
-            @"#124). Other folders are not affected.");
-        return -1;
-    }
     [KernelLock() lock];
     int result = -1;
     @autoreleasepool {
@@ -498,8 +510,7 @@ int terminus_bundle_window(int open) {
             NSLog(@"[Terminus] %@", line);
             NoteLogLine(line);
         };
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        int status = SessionInit(logger);
         if (status == KRWStatusOK) {
             NSString *failure = nil;
             result = krw_bundle_window(open != 0, saved, ^(uint64_t original) {
@@ -507,7 +518,7 @@ int terminus_bundle_window(int open) {
                     writeToURL:stateURL atomically:YES
                       encoding:NSUTF8StringEncoding error:nil];
             }, logger, &failure);
-            int closed = krw_deinit();
+            int closed = SessionDeinit();
             NSLog(@"[Terminus] bundle window %d: %d, krw_deinit=%d %@", open,
                   result, closed, failure ?: @"");
             if (failure) SetOwnershipError(failure);

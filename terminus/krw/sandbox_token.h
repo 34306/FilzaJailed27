@@ -1,6 +1,6 @@
 #import <Foundation/Foundation.h>
 
-#import "krw.h"
+#import "krw_ext.h"
 
 NS_ASSUME_NONNULL_BEGIN
 

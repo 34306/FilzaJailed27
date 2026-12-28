@@ -304,7 +304,7 @@ NSDictionary<NSString *, NSString *> *krw_sandbox_issue_tokens(
 
     // 2. Fast kernel I/O for the walk.
     BOOL openedSession = NO;
-    if (info.bulkReadWindowSize != 0 &&
+    if (krw_ext_bulk_useful() &&
         krw_kread_bulk_session_begin() == KRWStatusOK) {
         openedSession = YES;
     }
@@ -561,7 +561,7 @@ NSArray<NSString *> *krw_apfs_take_ownership(NSArray<NSString *> *paths,
         if (failure) *failure = walk->failure;
         return changed;
     }
-    BOOL openedSession = info.bulkReadWindowSize != 0 &&
+    BOOL openedSession = krw_ext_bulk_useful() &&
         krw_kread_bulk_session_begin() == KRWStatusOK;
     uint64_t proc = 0;
     if (FindSelfProc(walk, &layout, info.kernelSlide, &proc)) {
@@ -646,7 +646,7 @@ int krw_bundle_window(BOOL open_, uint64_t savedOriginal,
         if (failure) *failure = walk->failure;
         return -1;
     }
-    if (open_ && !(info.capabilities & KRWCapabilityCleanZeroWrite)) {
+    if (open_ && !krw_ext_clean_exact_write()) {
         // The name pointer is read by every path lookup below the
         // directory, so it may only ever hold a valid pointer or zero.
         Fail(walk, @"Writing into app bundles is not available on this "
@@ -669,7 +669,7 @@ int krw_bundle_window(BOOL open_, uint64_t savedOriginal,
         if (failure) *failure = walk->failure;
         return -1;
     }
-    BOOL openedSession = info.bulkReadWindowSize != 0 &&
+    BOOL openedSession = krw_ext_bulk_useful() &&
         krw_kread_bulk_session_begin() == KRWStatusOK;
     do {
         if (!gWindowSlot) {
