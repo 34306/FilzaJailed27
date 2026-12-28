@@ -646,6 +646,15 @@ int krw_bundle_window(BOOL open_, uint64_t savedOriginal,
         if (failure) *failure = walk->failure;
         return -1;
     }
+    if (open_ && !(info.capabilities & KRWCapabilityCleanZeroWrite)) {
+        // The name pointer is read by every path lookup below the
+        // directory, so it may only ever hold a valid pointer or zero.
+        Fail(walk, @"Writing into app bundles is not available on this "
+             @"device and iOS version yet: its kernel write passes through "
+             @"intermediate values that are not safe for this (issue #124).");
+        if (failure) *failure = walk->failure;
+        return -1;
+    }
     if (gWindowFD < 0) {
         gWindowFD = open(kWindowDirectory.fileSystemRepresentation,
                          O_RDONLY | O_DIRECTORY);

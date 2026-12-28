@@ -454,10 +454,11 @@ int terminus_bundle_window_is_open(void) {
 }
 
 // A13 and A14: one kernel write takes seconds there instead of
-// milliseconds, so the directory name stays swapped, and for a moment
-// empty, far longer than on the chips this was run on. An iPhone 11
-// restarted during a paste into an app bundle (#124), so the window is not
-// opened on these chips until that is understood.
+// milliseconds, so the directory name stays swapped far longer than on the
+// chips this was run on. The restart of an iPhone 11 during a paste into an
+// app bundle (#124) came from its write route (see
+// KRWCapabilityCleanZeroWrite), which krw_bundle_window() now refuses on any
+// chip; these chips stay off as well until one of them has run it.
 static BOOL BundleWindowTooSlow(void) {
     Class info = NSClassFromString(@"_ANEDeviceInfo");
     SEL subType = NSSelectorFromString(@"aneSubType");

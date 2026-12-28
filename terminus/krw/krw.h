@@ -31,6 +31,12 @@ typedef NS_OPTIONS(uint64_t, KRWCapabilities) {
     // The session survives separate API calls. This bit does not mean ANE
     // has stopped or that reads and writes use a reusable carrier.
     KRWCapabilityPersistentLifecycle = 1ULL << 11,
+    // An exact write shows other threads only the old value, zero, and the
+    // new value. True for the two-map zero carrier. The H12 zero carrier
+    // leaves parser residue in the target until the max store lands (a
+    // pointer field read 0xe93 in that gap and panicked an iPhone 11, #124),
+    // and the direct exact writer has not been examined.
+    KRWCapabilityCleanZeroWrite = 1ULL << 12,
 };
 
 typedef struct {

@@ -1068,7 +1068,13 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 }
 
 - (uint64_t)capabilities {
-    return _profile ? _profile->capabilities : 0;
+    if (!_profile) return 0;
+    uint64_t capabilities = _profile->capabilities;
+    if ((capabilities & KRWCapabilityTransientZeroWrite) &&
+        _profile->zeroMapCount == 2) {
+        capabilities |= KRWCapabilityCleanZeroWrite;
+    }
+    return capabilities;
 }
 
 - (NSString *)profileIdentifier {
