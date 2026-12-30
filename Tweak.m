@@ -271,16 +271,36 @@ static NSString *findBundlePath(NSString *bundleId) {
 }
 
 // --- Helper: find data container path ---
+// One pass over the containers fills a map; a miss rebuilds it at most once
+// every few seconds, so a list of many apps does not rescan for each row.
 static NSString *findDataContainer(NSString *bundleId) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *dataDir = @"/var/mobile/Containers/Data/Application";
-    for (NSString *uuid in [fm contentsOfDirectoryAtPath:dataDir error:nil]) {
-        NSString *uuidPath = [dataDir stringByAppendingPathComponent:uuid];
-        NSString *metaPlist = [uuidPath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
-        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPlist];
-        if ([meta[@"MCMMetadataIdentifier"] isEqualToString:bundleId]) return uuidPath;
+    static NSMutableDictionary<NSString *, NSString *> *map;
+    static CFAbsoluteTime built;
+    if (!bundleId.length) return nil;
+    @synchronized ([NSFileManager class]) {
+        NSString *hit = map[bundleId];
+        if (hit && [[NSFileManager defaultManager] fileExistsAtPath:hit]) return hit;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (map && now - built < 5) return nil;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dataDir = @"/var/mobile/Containers/Data/Application";
+        NSMutableDictionary *fresh = [NSMutableDictionary dictionary];
+        for (NSString *uuid in [fm contentsOfDirectoryAtPath:dataDir error:nil]) {
+            NSString *uuidPath = [dataDir stringByAppendingPathComponent:uuid];
+            NSString *metaPlist = [uuidPath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+            NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPlist];
+            NSString *identifier = meta[@"MCMMetadataIdentifier"];
+            if ([identifier isKindOfClass:NSString.class]) fresh[identifier] = uuidPath;
+        }
+        // An empty result before the sandbox is open is not kept.
+        if (fresh.count) { map = fresh; built = now; }
+        return fresh[bundleId];
     }
-    return nil;
+}
+
+static BOOL isDataContainerPath(NSString *path) {
+    return [path hasPrefix:@"/var/mobile/Containers/Data/"] ||
+        [path hasPrefix:@"/private/var/mobile/Containers/Data/"];
 }
 
 // --- Helper: find best icon in bundle ---
@@ -416,12 +436,16 @@ static void hook_setAppProxy(id self, SEL _cmd, id proxy) {
 
     // Fix document path
     NSString *docPath = ((id(*)(id,SEL))objc_msgSend)(self, NSSelectorFromString(@"documentPath"));
-    if (!docPath) {
+    // A path outside the data containers (Filza falls back to the bundle)
+    // is replaced when the app does have a data container (#126).
+    if (!docPath || !isDataContainerPath(docPath)) {
+        NSString *found = nil;
         NSURL *dataURL = [proxy dataContainerURL];
-        if (dataURL) docPath = [dataURL path];
-        if (!docPath) docPath = findDataContainer(bundleId);
-        if (docPath) {
-            ((void(*)(id,SEL,id))objc_msgSend)(self, NSSelectorFromString(@"setDocumentPath:"), docPath);
+        if (dataURL && isDataContainerPath([dataURL path])) found = [dataURL path];
+        if (!found) found = findDataContainer(bundleId);
+        if (!found && !docPath && dataURL) found = [dataURL path];
+        if (found) {
+            ((void(*)(id,SEL,id))objc_msgSend)(self, NSSelectorFromString(@"setDocumentPath:"), found);
         }
     }
 
