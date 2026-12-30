@@ -53,7 +53,7 @@ __unused static const KRWTemplate kZeroS6 = {
     "zero_s6_template", 65536,
     "033b23a9b4f4d9cca3fd2621b0ffca87e0aa706f16e91f66a9d2d991206ff931",
 };
-static const KRWTemplate kZeroS9 = {
+__unused static const KRWTemplate kZeroS9 = {
     "zero_s9_template", 65536,
     "9c04e4cff00cd8635cbf1cb25544193eb613a52d53461d7d3206fe166ff65cfe",
 };
@@ -259,7 +259,7 @@ BOOL KRWTargetConfigure(const KRWKernelLayout *layout,
             configured.transientZeroWrite = redirectGeometry;
             configured.zeroMapCount = redirectGeometry ? 2 : 1;
             read = &kReadS9;
-            zero = redirectGeometry ? &kZeroRedirect : &kZeroS9;
+            zero = redirectGeometry ? &kZeroRedirect : &kZeroGeneric;
             break;
         case 10:
         case 11:
