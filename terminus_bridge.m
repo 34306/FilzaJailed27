@@ -26,7 +26,32 @@ static void SessionTaskEnd(void) {
     }
     gSessionTask = 0;
 }
+// A kernel session that was not closed by the process that opened it (the app was killed, or suspended and then
+// removed, while it worked) leaves the kernel's borrowed state as it was at that moment - a pointer can still be
+// zero. The next session then hangs, or the kernel reads that pointer and the device restarts (#146: a data abort
+// in the host statistics cache right after the app was opened again). A file marks an open session for this boot;
+// while it is there no new session is started.
+static NSString *gSessionRefusal;
+static NSURL *SessionMarkerURL(void) {
+    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
+                                                        inDomains:NSUserDomainMask].firstObject;
+    return [caches URLByAppendingPathComponent:@"krw-session-open"];
+}
+static NSString *BootSession(void) {
+    char value[64] = {0}; size_t size = sizeof value - 1;
+    return sysctlbyname("kern.bootsessionuuid", value, &size, NULL, 0) == 0 ? @(value) : @"";
+}
+static NSString *SessionFailureReason(void) { return gSessionRefusal ?: krw_last_error() ?: @""; }
+
 static int SessionInit(krw_log_block_t logger) {
+    gSessionRefusal = nil;
+    NSString *boot = BootSession();
+    NSString *open = [NSString stringWithContentsOfURL:SessionMarkerURL() encoding:NSUTF8StringEncoding error:nil];
+    if (boot.length && [open isEqualToString:boot]) {
+        gSessionRefusal = @"the last kernel session was cut off (Filza was closed or removed from memory while it "
+            @"worked). Restart the device before using protected folders again.";
+        return KRWStatusNotReady;
+    }
     Class application = NSClassFromString(@"UIApplication");
     id app = application ? ((id (*)(id, SEL))objc_msgSend)(
         (id)application, NSSelectorFromString(@"sharedApplication")) : nil;
@@ -36,12 +61,24 @@ static int SessionInit(krw_log_block_t logger) {
                 @"beginBackgroundTaskWithName:expirationHandler:"),
             @"kernel session", nil);
     }
-    int status = krw_init(logger);
-    if (status != KRWStatusOK) SessionTaskEnd();
+    // The mark is set when the engine has the kernel's addresses and turns to the kernel itself. Finding them
+    // writes nothing there, and that is the part the system ends an app in when memory is short.
+    krw_log_block_t marking = ^(NSString *line) {
+        if (boot.length && [line hasPrefix:@"KRW target derived"])
+            [boot writeToURL:SessionMarkerURL() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (logger) logger(line);
+    };
+    int status = krw_init(marking);
+    if (status != KRWStatusOK) {
+        // A refused start has closed what it opened. One that failed half-way keeps the mark.
+        if (!krw_is_ready()) [NSFileManager.defaultManager removeItemAtURL:SessionMarkerURL() error:nil];
+        SessionTaskEnd();
+    }
     return status;
 }
 static int SessionDeinit(void) {
     int closed = krw_deinit();
+    if (closed == KRWStatusOK) [NSFileManager.defaultManager removeItemAtURL:SessionMarkerURL() error:nil];
     SessionTaskEnd();
     return closed;
 }
@@ -321,8 +358,8 @@ static int SandboxEscapeLocked(void) {
                 @"supported." : @"";
             // A reboot does not help a build without support or a download
             // that fails.
-            NSString *reason = krw_last_error() ?: @"";
-            BOOL retryable = !hint.length && ![reason hasPrefix:@"KPF:"] &&
+            NSString *reason = SessionFailureReason();
+            BOOL retryable = !gSessionRefusal && !hint.length && ![reason hasPrefix:@"KPF:"] &&
                 ![reason containsString:@"kernelcache"];
             if (NoteFailure(retryable) >= 2) hint = kRebootHint;
             RecordStatus([NSString stringWithFormat:
@@ -459,7 +496,7 @@ static int OwnershipSession(uid_t owner, gid_t group,
             result = failure && !all.count ? -1 : (int)all.count;
         } else {
             SetOwnershipError([NSString stringWithFormat:
-                @"krw_init failed (%d): %@", status, krw_last_error()]);
+                @"krw_init failed (%d): %@", status, SessionFailureReason()]);
             NSLog(@"[Terminus] ownership: %@", gOwnershipError);
         }
         [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
@@ -528,7 +565,7 @@ int terminus_bundle_window(int open) {
             }
         } else {
             SetOwnershipError([NSString stringWithFormat:
-                @"krw_init failed (%d): %@", status, krw_last_error()]);
+                @"krw_init failed (%d): %@", status, SessionFailureReason()]);
             NSLog(@"[Terminus] bundle window: %@", gOwnershipError);
         }
     }
