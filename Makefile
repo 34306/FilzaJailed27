@@ -25,15 +25,18 @@ FilzaApplySandboxExt_FILES += XPF/external/ChOma/src/arm64.c XPF/external/ChOma/
 
 # --- Terminus (iOS 27.0 - 27.2.1): ANE kernel r/w, patchfinder, tokens ---
 TERMINUS_OBJC = terminus_bridge.m \
-    terminus/krw/krw.m terminus/krw/krw_api.m terminus/krw/transport.m \
-    terminus/krw/hwx_layout.m terminus/krw/target_profile.m \
-    terminus/krw/libkrw_conformance.m terminus/krw/sandbox_token.m \
+    terminus/krw/krw.m terminus/krw/krw_api.m terminus/krw/krw_private.m \
+    terminus/krw/krw_ane_read.m terminus/krw/krw_ane_write.m \
+    terminus/krw/krw_bulk.m terminus/krw/krw_socket.m terminus/krw/krw_util.m \
+    terminus/krw/transport.m terminus/krw/hwx_layout.m terminus/krw/target.m \
+    terminus/krw/krw_ext.m terminus/krw/sandbox_token.m \
     terminus/third_party/libgrabkernel2/src/appledb.m \
     terminus/third_party/libgrabkernel2/src/grabkernel.m \
     terminus/third_party/libgrabkernel2/src/utils.m \
     terminus/third_party/partial/src/partial.m
 FilzaApplySandboxExt_FILES += $(TERMINUS_OBJC) \
-    terminus/kaslr/kaslr_slide.c terminus/kaslr/leak.c terminus/kpf/kpf.c
+    terminus/kaslr/kaslr_slide.c terminus/kaslr/kernel_layout.c \
+    terminus/kaslr/leak.c terminus/kpf/kpf.c
 
 TERMINUS_INCLUDES = -I$(PWD)/terminus/krw -I$(PWD)/terminus/kaslr -I$(PWD)/terminus/kpf \
     -I$(PWD)/terminus/third_party/libgrabkernel2/include \
@@ -43,11 +46,13 @@ TERMINUS_INCLUDES = -I$(PWD)/terminus/krw -I$(PWD)/terminus/kaslr -I$(PWD)/termi
 $(foreach f,$(TERMINUS_OBJC),$(eval $(f)_CFLAGS = -fobjc-arc $(TERMINUS_INCLUDES)))
 terminus/kaslr/kaslr_slide.c_CFLAGS = $(TERMINUS_INCLUDES)
 terminus/kaslr/leak.c_CFLAGS = $(TERMINUS_INCLUDES)
+terminus/kaslr/kernel_layout.c_CFLAGS = $(TERMINUS_INCLUDES)
 terminus/kpf/kpf.c_CFLAGS = $(TERMINUS_INCLUDES)
 
 # The HWX carriers travel inside the dylib (segment __HWX), so the injected
 # tweak needs no bundle resources.
-TERMINUS_HWX = read read_h12 write_max write_exact6 zero zero_h12 zero_h18
+TERMINUS_HWX = read read_h12 read_h13 read_s6 read_s9 write_max write_exact6 \
+    zero zero_h12 zero_h18 zero_s6 zero_s9
 FilzaApplySandboxExt_LDFLAGS += $(foreach t,$(TERMINUS_HWX),-Wl,-sectcreate,__HWX,__$(t),$(PWD)/terminus/resources/$(t)_template.hwx)
 FilzaApplySandboxExt_LDFLAGS += -lcompression
 

@@ -1,3 +1,4 @@
+#import <objc/message.h>
 #import "terminus_bridge.h"
 
 #import <Foundation/Foundation.h>
@@ -7,6 +8,80 @@
 
 #import "terminus/krw/krw.h"
 #import "terminus/krw/sandbox_token.h"
+
+// A kernel session has to be closed by the process that opened it: an
+// interrupted one leaves kernel state redirected (the next session hangs
+// until a reboot, and on the socket carrier closing the app first can
+// restart the device). Sessions take a fraction of a second to a few
+// seconds; background time keeps iOS from suspending the app in the middle
+// of one when the user leaves it.
+static NSUInteger gSessionTask;     // UIBackgroundTaskInvalid is 0
+static void SessionTaskEnd(void) {
+    id app = ((id (*)(id, SEL))objc_msgSend)(
+        (id)NSClassFromString(@"UIApplication"),
+        NSSelectorFromString(@"sharedApplication"));
+    if (app && gSessionTask) {
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(
+            app, NSSelectorFromString(@"endBackgroundTask:"), gSessionTask);
+    }
+    gSessionTask = 0;
+}
+// A kernel session that was not closed by the process that opened it (the app was killed, or suspended and then
+// removed, while it worked) leaves the kernel's borrowed state as it was at that moment - a pointer can still be
+// zero. The next session then hangs, or the kernel reads that pointer and the device restarts (#146: a data abort
+// in the host statistics cache right after the app was opened again). A file marks an open session for this boot;
+// while it is there no new session is started.
+static NSString *gSessionRefusal;
+static NSURL *SessionMarkerURL(void) {
+    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
+                                                        inDomains:NSUserDomainMask].firstObject;
+    return [caches URLByAppendingPathComponent:@"krw-session-open"];
+}
+static NSString *BootSession(void) {
+    char value[64] = {0}; size_t size = sizeof value - 1;
+    return sysctlbyname("kern.bootsessionuuid", value, &size, NULL, 0) == 0 ? @(value) : @"";
+}
+static NSString *SessionFailureReason(void) { return gSessionRefusal ?: krw_last_error() ?: @""; }
+
+static int SessionInit(krw_log_block_t logger) {
+    gSessionRefusal = nil;
+    NSString *boot = BootSession();
+    NSString *open = [NSString stringWithContentsOfURL:SessionMarkerURL() encoding:NSUTF8StringEncoding error:nil];
+    if (boot.length && [open isEqualToString:boot]) {
+        gSessionRefusal = @"the last kernel session was cut off (Filza was closed or removed from memory while it "
+            @"worked). Restart the device before using protected folders again.";
+        return KRWStatusNotReady;
+    }
+    Class application = NSClassFromString(@"UIApplication");
+    id app = application ? ((id (*)(id, SEL))objc_msgSend)(
+        (id)application, NSSelectorFromString(@"sharedApplication")) : nil;
+    if (app && !gSessionTask) {
+        gSessionTask = ((NSUInteger (*)(id, SEL, id, id))objc_msgSend)(
+            app, NSSelectorFromString(
+                @"beginBackgroundTaskWithName:expirationHandler:"),
+            @"kernel session", nil);
+    }
+    // The mark is set when the engine has the kernel's addresses and turns to the kernel itself. Finding them
+    // writes nothing there, and that is the part the system ends an app in when memory is short.
+    krw_log_block_t marking = ^(NSString *line) {
+        if (boot.length && [line hasPrefix:@"KRW target derived"])
+            [boot writeToURL:SessionMarkerURL() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (logger) logger(line);
+    };
+    int status = krw_init(marking);
+    if (status != KRWStatusOK) {
+        // A refused start has closed what it opened. One that failed half-way keeps the mark.
+        if (!krw_is_ready()) [NSFileManager.defaultManager removeItemAtURL:SessionMarkerURL() error:nil];
+        SessionTaskEnd();
+    }
+    return status;
+}
+static int SessionDeinit(void) {
+    int closed = krw_deinit();
+    if (closed == KRWStatusOK) [NSFileManager.defaultManager removeItemAtURL:SessionMarkerURL() error:nil];
+    SessionTaskEnd();
+    return closed;
+}
 
 extern int64_t sandbox_extension_consume(const char *token);
 
@@ -146,13 +221,10 @@ bool terminus_consume_cached_tokens(void) {
 
 // A run that takes the device down never reaches the cleanup below, so its
 // marker survives into the next boot. Two such runs in a row turn the exploit
-// off until the user deletes Documents/.terminus_attempts.
+// off until the user deletes Documents/.terminus_attempts. A marker left in
+// the same boot only means the app was closed or killed while it was working
+// (the KASLR step alone can take a minute); that is harmless and never locks.
 static const NSInteger kMaximumPanics = 2;
-
-// A run killed after the kernel-write phase begins may leave host_statistics64
-// cache entries half restored. Only a reboot clears that state, so an
-// interrupted run on the same boot must not be retried.
-static const NSInteger kMaximumUnfinishedAttempts = 1;
 
 // Right after a boot the system is still starting daemons and paging; the
 // kernel-stack groom and the ANE loads are unreliable until that settles.
@@ -204,43 +276,22 @@ int terminus_sandbox_escape(void) {
 
 static int SandboxEscapeLocked(void) {
     @autoreleasepool {
-        // "<panics> <armed> <build stamp> <boot>": a new build starts from
-        // zero; a new boot advances panics only if the last run was armed.
+        // "<panics> <build stamp> <boot>": a new build of the tweak starts
+        // from zero, so an update is never locked out by an older build.
         NSURL *attemptsURL = StateURL(@".terminus_attempts");
         NSString *stamp = @(__DATE__ "_" __TIME__);
         stamp = [stamp stringByReplacingOccurrencesOfString:@" " withString:@"_"];
-        NSString *boot = BootIdentity() ?: @"";
         NSArray<NSString *> *saved = [[[NSString
             stringWithContentsOfURL:attemptsURL encoding:NSUTF8StringEncoding
                               error:nil] stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet]
             componentsSeparatedByString:@" "];
-        NSString *bootTag = [(BootIdentity() ?: @"-")
+        NSString *bootTag = [BootIdentity() ?: @"-"
             stringByReplacingOccurrencesOfString:@" " withString:@"_"];
         NSInteger panics = 0;
-        NSInteger attempts = 0;
-        if (saved.count == 4 && [saved[2] isEqual:stamp]) {
-            panics = saved[0].integerValue;
-            BOOL armed = saved[1].integerValue != 0;
-            if ([saved[3] isEqual:bootTag]) {
-                attempts = armed ? kMaximumUnfinishedAttempts : 0;
-            } else if (armed) {
-                panics += 1;
-            }
-        } else if (saved.count == 3 && [saved[1] isEqual:stamp]) {
-            // Upstream 3.3-era file has no armed field; a surviving marker
-            // means the previous run was interrupted.
-            panics = saved[0].integerValue;
-            if ([saved[2] isEqual:bootTag]) {
-                attempts = kMaximumUnfinishedAttempts;
-            } else {
-                panics += 1;
-            }
-        } else if (saved.count == 2 && saved[0].integerValue > 0) {
-            // 3.2-era file has no boot identity. Do not assume the current
-            // boot is clean: require one reboot, and rewrite the file with
-            // this boot so the next launch after rebooting resets it.
-            attempts = kMaximumUnfinishedAttempts;
+        if (saved.count == 3 && [saved[1] isEqual:stamp]) {
+            panics = saved[0].integerValue +
+                ([saved[2] isEqual:bootTag] ? 0 : 1);
         }
         if (panics >= kMaximumPanics) {
             RecordStatus([NSString stringWithFormat:
@@ -249,26 +300,14 @@ static int SandboxEscapeLocked(void) {
                 (long)panics]);
             return -10;
         }
-        if (attempts >= kMaximumUnfinishedAttempts) {
-            if (saved.count != 4 || ![saved[3] isEqual:bootTag]) {
-                [[NSString stringWithFormat:@"%ld %ld %@ %@\n",
-                    (long)panics, (long)attempts, stamp, bootTag]
-                    writeToURL:attemptsURL atomically:YES
-                     encoding:NSUTF8StringEncoding error:nil];
-            }
-            RecordStatus(@"previous attempt was interrupted on this boot. "
-                @"Reboot your iPhone, then reopen Filza.");
-            return -10;
-        }
         void (^arm)(BOOL) = ^(BOOL armed) {
             if (armed) {
-                [[NSString stringWithFormat:@"%ld 1 %@ %@\n", (long)panics,
+                [[NSString stringWithFormat:@"%ld %@ %@\n", (long)panics,
                     stamp, bootTag] writeToURL:attemptsURL atomically:YES
                              encoding:NSUTF8StringEncoding error:nil];
             } else {
-                [[NSString stringWithFormat:@"%ld 0 %@ %@\n", (long)panics,
-                    stamp, bootTag] writeToURL:attemptsURL atomically:YES
-                             encoding:NSUTF8StringEncoding error:nil];
+                [NSFileManager.defaultManager removeItemAtURL:attemptsURL
+                                                        error:nil];
             }
         };
         // A run that was cut short (app closed or killed) leaves gigabytes
@@ -293,17 +332,21 @@ static int SandboxEscapeLocked(void) {
                   kBootCooldownSeconds - sinceBoot);
             usleep((useconds_t)((kBootCooldownSeconds - sinceBoot) * 1e6));
         }
-        arm(NO);
+        arm(YES);
 
-        // krw_init only reads the kernel (kernelcache/KASLR disclosure). The
-        // first kernel write happens in krw_sandbox_issue_tokens, so do not
-        // count a force-quit during the slow KASLR phase as an unfinished run.
+        // Closing the app during the kernelcache download is not a crash:
+        // the counter is off for exactly that phase.
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
             NoteLogLine(line);
+            if ([line containsString:@"KASLR downloading exact"]) {
+                arm(NO);
+            } else if ([line containsString:@"KASLR kernelcache downloaded"] ||
+                       [line containsString:@"KASLR kernelcache download failed"]) {
+                arm(YES);
+            }
         };
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        int status = SessionInit(logger);
         if (status != KRWStatusOK) {
             NSString *build = SysctlString("kern.osversion") ?: @"";
             unichar last = build.length ?
@@ -315,8 +358,8 @@ static int SandboxEscapeLocked(void) {
                 @"supported." : @"";
             // A reboot does not help a build without support or a download
             // that fails.
-            NSString *reason = krw_last_error() ?: @"";
-            BOOL retryable = !hint.length && ![reason hasPrefix:@"KPF:"] &&
+            NSString *reason = SessionFailureReason();
+            BOOL retryable = !gSessionRefusal && !hint.length && ![reason hasPrefix:@"KPF:"] &&
                 ![reason containsString:@"kernelcache"];
             if (NoteFailure(retryable) >= 2) hint = kRebootHint;
             RecordStatus([NSString stringWithFormat:
@@ -326,12 +369,11 @@ static int SandboxEscapeLocked(void) {
             [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];
             return -1;
         }
-        arm(YES);
 
         NSString *failure = nil;
         NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(
             @[@"/", @"/private/var"], logger, &failure);
-        int closed = krw_deinit();
+        int closed = SessionDeinit();
         NSLog(@"[Terminus] krw_deinit=%d", closed);
         [NSFileManager.defaultManager removeItemAtURL:attemptsURL error:nil];
         if (!tokens.count) {
@@ -341,6 +383,7 @@ static int SandboxEscapeLocked(void) {
             return -2;
         }
 
+        NSString *boot = BootIdentity();
         if (boot.length) {
             [@{@"boot": boot, @"tokens": tokens}
                 writeToURL:StateURL(@".terminus_tokens") atomically:YES];
@@ -353,9 +396,11 @@ static int SandboxEscapeLocked(void) {
     }
 }
 
-// Ownership changes write to kernel heap objects. If the device goes down
-// during one, the marker survives into the next boot and the feature stays
-// off until Documents/.terminus_own_attempt is deleted.
+// Ownership changes write to kernel heap objects. The marker holds the boot
+// it was written in and how many sessions in a row were cut short by a
+// restart. One such restart is forgiven (the app may simply have been killed
+// before an ordinary reboot); after two in a row the feature stays off until
+// Documents/.terminus_own_attempt is deleted.
 int terminus_take_ownership(NSArray<NSString *> *paths) {
     return terminus_set_owner(paths, getuid(), (gid_t)-1);
 }
@@ -394,22 +439,34 @@ static int OwnershipSession(uid_t owner, gid_t group,
             encoding:NSUTF8StringEncoding error:nil]
             stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (saved.length && ![saved isEqualToString:bootTag]) {
-            SetOwnershipError(@"ownership changes are off: the device "
-                @"restarted during one. Delete Documents/.terminus_own_attempt "
-                @"to turn them back on.");
-            NSLog(@"[Terminus] %@", gOwnershipError);
-            [KernelLock() unlock];
-            return -1;
+        NSArray<NSString *> *fields = saved.length
+            ? [saved componentsSeparatedByString:@" "] : @[];
+        NSInteger strikes = 0;
+        if (fields.count) {
+            strikes = fields.count > 1 ? MAX(fields[1].integerValue, 1) : 1;
+            if ([fields[0] isEqualToString:bootTag]) {
+                // Left by this boot: the process died, the device did not.
+                strikes -= 1;
+            } else if (strikes >= 2) {
+                SetOwnershipError(@"ownership changes are off: the device "
+                    @"restarted during one twice in a row. Delete "
+                    @"Documents/.terminus_own_attempt to turn them back on.");
+                NSLog(@"[Terminus] %@", gOwnershipError);
+                [KernelLock() unlock];
+                return -1;
+            } else {
+                NSLog(@"[Terminus] ownership: an earlier session ended in a "
+                      @"restart; trying once more");
+            }
         }
-        [bootTag writeToURL:markerURL atomically:YES
-                   encoding:NSUTF8StringEncoding error:nil];
+        [[NSString stringWithFormat:@"%@ %ld", bootTag, (long)(strikes + 1)]
+            writeToURL:markerURL atomically:YES
+              encoding:NSUTF8StringEncoding error:nil];
         krw_log_block_t logger = ^(NSString *line) {
             NSLog(@"[Terminus] %@", line);
             NoteLogLine(line);
         };
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        int status = SessionInit(logger);
         if (status == KRWStatusOK) {
             NSMutableArray<NSString *> *all = [NSMutableArray array];
             NSString *failure = nil;
@@ -418,7 +475,7 @@ static int OwnershipSession(uid_t owner, gid_t group,
                     paths, owner, group, logger, &failure)];
                 if (!failure) paths = next();
             }
-            int closed = krw_deinit();
+            int closed = SessionDeinit();
             NSLog(@"[Terminus] ownership: %lu changed, krw_deinit=%d%@",
                   (unsigned long)all.count, closed,
                   failure ? [@", " stringByAppendingString:failure] : @"");
@@ -439,7 +496,7 @@ static int OwnershipSession(uid_t owner, gid_t group,
             result = failure && !all.count ? -1 : (int)all.count;
         } else {
             SetOwnershipError([NSString stringWithFormat:
-                @"krw_init failed (%d): %@", status, krw_last_error()]);
+                @"krw_init failed (%d): %@", status, SessionFailureReason()]);
             NSLog(@"[Terminus] ownership: %@", gOwnershipError);
         }
         [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
@@ -462,4 +519,56 @@ int terminus_take_ownership_stepwise(NSString *(^next)(void)) {
         NSString *path = next();
         return path ? @[path] : nil;
     });
+}
+
+int terminus_bundle_window_is_open(void) {
+    return krw_bundle_window_is_open();
+}
+
+int terminus_bundle_window(int open) {
+    if (!terminus_os_supported()) return -1;
+    [KernelLock() lock];
+    int result = -1;
+    @autoreleasepool {
+        // "<boot> <name pointer>", written before the first kernel write and
+        // removed once the name is back.
+        NSURL *stateURL = StateURL(@".terminus_bundle_window");
+        NSString *bootTag = BootIdentity() ?: @"-";
+        uint64_t saved = 0;
+        NSArray<NSString *> *parts = [[[NSString
+            stringWithContentsOfURL:stateURL encoding:NSUTF8StringEncoding
+            error:nil] stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet]
+            componentsSeparatedByString:@" "];
+        if (parts.count == 2 && [parts[0] isEqualToString:bootTag]) {
+            saved = strtoull(parts[1].UTF8String, NULL, 16);
+        }
+        krw_log_block_t logger = ^(NSString *line) {
+            NSLog(@"[Terminus] %@", line);
+            NoteLogLine(line);
+        };
+        int status = SessionInit(logger);
+        if (status == KRWStatusOK) {
+            NSString *failure = nil;
+            result = krw_bundle_window(open != 0, saved, ^(uint64_t original) {
+                [[NSString stringWithFormat:@"%@ %llx", bootTag, original]
+                    writeToURL:stateURL atomically:YES
+                      encoding:NSUTF8StringEncoding error:nil];
+            }, logger, &failure);
+            int closed = SessionDeinit();
+            NSLog(@"[Terminus] bundle window %d: %d, krw_deinit=%d %@", open,
+                  result, closed, failure ?: @"");
+            if (failure) SetOwnershipError(failure);
+            if (!krw_bundle_window_is_open()) {
+                [NSFileManager.defaultManager removeItemAtURL:stateURL
+                                                        error:nil];
+            }
+        } else {
+            SetOwnershipError([NSString stringWithFormat:
+                @"krw_init failed (%d): %@", status, SessionFailureReason()]);
+            NSLog(@"[Terminus] bundle window: %@", gOwnershipError);
+        }
+    }
+    [KernelLock() unlock];
+    return result;
 }

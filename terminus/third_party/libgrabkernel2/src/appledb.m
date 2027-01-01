@@ -172,11 +172,16 @@ static NSString *getFirmwareURLFromDirect(NSString *osStr, NSString *build, NSSt
 // Every usable link for the device, restore images before full OTA images.
 static void appendCandidates(NSMutableArray<NSDictionary *> *out, NSArray<NSDictionary<NSString *, id> *> *sources,
                              NSString *modelIdentifier) {
-    for (NSString *type in @[@"ipsw", @"ota"]) {
+    // Update images that need a prerequisite build come last: some builds
+    // (24B120 on iPhone12,1) were only published that way, and those archives
+    // still carry the whole kernelcache under AssetData/boot.
+    for (NSString *pass in @[@"ipsw", @"ota", @"ota-delta"]) {
+        NSString *type = [pass isEqualToString:@"ipsw"] ? @"ipsw" : @"ota";
+        BOOL delta = [pass isEqualToString:@"ota-delta"];
         for (NSDictionary<NSString *, id> *source in sources) {
             if (![source isKindOfClass:NSDictionary.class] || ![source[@"type"] isEqual:type]) continue;
             if (![source[@"deviceMap"] containsObject:modelIdentifier]) continue;
-            if ([type isEqualToString:@"ota"] && source[@"prerequisiteBuild"]) continue;
+            if ([type isEqualToString:@"ota"] && (source[@"prerequisiteBuild"] != nil) != delta) continue;
             for (NSDictionary<NSString *, id> *link in source[@"links"]) {
                 NSURL *url = [NSURL URLWithString:link[@"url"]];
                 if (!url || [hostsNeedingAuth containsObject:url.host] || ![link[@"active"] boolValue]) continue;
